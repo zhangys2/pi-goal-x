@@ -16,7 +16,7 @@ import { GoalService, type GoalServiceRef } from "../extensions/goal-service.ts"
 import { cloneGoal, createGoal, type GoalRecord } from "../extensions/goal-record.ts";
 import { writeActiveGoalFile, parseGoalFile, serializeGoalFile } from "../extensions/storage/goal-files.ts";
 import { goalLedgerPath, type GoalLedgerEvent } from "../extensions/goal-ledger.ts";
-import { recordGoalMeasurements } from "../extensions/goal-measurements.ts";
+import type { recordGoalMeasurements } from "../extensions/goal-measurements.ts";
 import { acquireGoalLock } from "../extensions/storage/goal-lock.ts";
 
 // ── Fake ref: in-memory pool + focus mirroring the extension's closure state ─

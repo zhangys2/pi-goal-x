@@ -1,4 +1,6 @@
-import type { GoalContinuation } from "./goal-scheduler-state.ts";
+import {dropBlankStatus, dropKey} from "./goal-tool-defs.ts";
+export {dropBlankStatus, dropKey};
+import type {GoalContinuation} from "./goal-scheduler-state.ts";
 
 export interface TaskProgressInput {
 	task_id: string;
@@ -49,81 +51,55 @@ export function normalizeTaskProgress(input: unknown): Result {
 }
 
 type GoalUpdatePlan =
-	| { action: "complete"; completionSummary?: string }
-	| { action: "blocked"; reason: string; attemptedActions: string[]; suggestedAction: string }
-	| { action: "paused"; reason: string; suggestedAction?: string }
-	| { action: "continuation"; continuation: GoalContinuation };
+	| {action: "complete"; completionSummary?: string}
+	| {action: "blocked"; reason: string; attemptedActions: string[]; suggestedAction: string}
+	| {action: "paused"; reason: string; suggestedAction?: string}
+	| {action: "continuation"; continuation: GoalContinuation};
 
-/** Classify and validate transport-filled fields before the caller flushes state. */
-export function planUpdateGoal(input: unknown): { ok: true; plan: GoalUpdatePlan } | { ok: false; message: string } {
-	const fail = (message: string) => ({ ok: false as const, message });
+/** Classify once before the caller flushes or changes any state. */
+export function planUpdateGoal(input: unknown): {ok: true; plan: GoalUpdatePlan} | {ok: false; message: string} {
+	const fail = (message: string) => ({ok: false as const, message});
 	const keys = ["status", "continuation", "reason", "attempted_actions", "suggested_action", "completion_summary"];
-	if (!object(input) || Object.keys(input).some(key => !keys.includes(key))) {
-		return fail("Provide a lifecycle status or continuation using the declared fields.");
-	}
+	if (!object(input) || Object.keys(input).some(key => !keys.includes(key))) return fail("Provide a lifecycle status or continuation using the declared fields.");
 	const strings: Record<string, string> = {};
 	for (const key of ["status", "reason", "suggested_action", "completion_summary"]) {
 		const value = input[key];
 		if (value === undefined) continue;
 		if (typeof value !== "string") return fail(`${key} must be a string.`);
-		if (value.trim()) strings[key] = value.trim();
+		if (value.trim()) strings[key] = value;
 	}
 	const status = strings.status;
-	if (status && !["complete", "blocked", "paused"].includes(status)) {
-		return fail("status must be complete, blocked, or paused.");
-	}
+	if (status && !["complete", "blocked", "paused"].includes(status)) return fail("status must be complete, blocked, or paused.");
 	const rawActions = input.attempted_actions;
-	if (rawActions !== undefined && (!Array.isArray(rawActions) || rawActions.length > 8
-		|| rawActions.some(action => typeof action !== "string" || action.length > 240))) {
-		return fail("attempted_actions must contain at most eight strings of at most 240 characters.");
-	}
-	const attemptedActions = (rawActions as string[] | undefined)?.filter(action => action.trim()).map(action => action.trim()) ?? [];
+	if (rawActions !== undefined && (!Array.isArray(rawActions) || rawActions.length > 8 || rawActions.some(a => typeof a !== "string" || a.length > 240))) return fail("attempted_actions must contain at most eight strings of at most 240 characters.");
+	const attemptedActions: string[] = (rawActions ?? []).filter((action: string) => action.trim());
 	let continuation: GoalContinuation | undefined;
 	if (input.continuation !== undefined) {
 		const raw = input.continuation;
 		if (!object(raw)) return fail("continuation must be a ready or wait object.");
 		if (raw.kind === "ready" && Object.keys(raw).length === 1) {
-			if (!status) continuation = { kind: "ready" };
+			if (!status) continuation = {kind: "ready"};
 		} else if (raw.kind === "wait" && Object.keys(raw).every(key => ["kind", "reason", "deadline", "depends_on", "wait_id", "polling"].includes(key))) {
-			if (typeof raw.reason !== "string" || !raw.reason.trim() || raw.reason.length > 2000
-				|| typeof raw.deadline !== "string"
-				|| (raw.depends_on !== undefined && raw.depends_on !== "producer" && raw.depends_on !== "user")
-				|| (raw.wait_id !== undefined && typeof raw.wait_id !== "string")) {
-				return fail("continuation.wait requires reason and deadline strings; depends_on and wait_id must be valid.");
-			}
-			let polling: { interval_seconds: number; max_checks: number } | undefined;
+			if (typeof raw.reason !== "string" || !raw.reason.trim() || raw.reason.length > 2000 || typeof raw.deadline !== "string" || (raw.depends_on !== undefined && raw.depends_on !== "producer" && raw.depends_on !== "user") || (raw.wait_id !== undefined && typeof raw.wait_id !== "string")) return fail("continuation.wait requires reason and deadline strings; depends_on and wait_id must be valid.");
+			let polling: {interval_seconds: number; max_checks: number} | undefined;
 			if (raw.polling !== undefined) {
-				const value = raw.polling;
-				if (!object(value) || Object.keys(value).some(key => !["interval_seconds", "max_checks"].includes(key))
-					|| typeof value.interval_seconds !== "number" || !Number.isSafeInteger(value.interval_seconds)
-					|| value.interval_seconds < 1 || value.interval_seconds > 2147483
-					|| typeof value.max_checks !== "number" || !Number.isSafeInteger(value.max_checks) || value.max_checks < 1) {
-					return fail("continuation.polling requires positive whole interval_seconds and max_checks.");
-				}
-				polling = { interval_seconds: value.interval_seconds, max_checks: value.max_checks };
+				const p = raw.polling;
+				if (!object(p) || Object.keys(p).some(key => !["interval_seconds", "max_checks"].includes(key)) || typeof p.interval_seconds !== "number" || !Number.isSafeInteger(p.interval_seconds) || p.interval_seconds < 1 || p.interval_seconds > 2147483 || typeof p.max_checks !== "number" || !Number.isSafeInteger(p.max_checks) || p.max_checks < 1) return fail("continuation.polling requires positive whole interval_seconds and max_checks.");
+				polling = {interval_seconds: p.interval_seconds, max_checks: p.max_checks};
 			}
-			continuation = {
-				kind: "wait",
-				reason: raw.reason,
-				deadline: raw.deadline,
-				...(raw.depends_on === undefined ? {} : { depends_on: raw.depends_on as "producer" | "user" }),
-				...(raw.wait_id === undefined ? {} : { wait_id: raw.wait_id as string }),
-				...(polling ? { polling } : {}),
-			};
-		} else return fail("continuation must be payload-free ready or a valid wait; unexpected fields are not filler.");
+			continuation = {kind: "wait", reason: raw.reason, deadline: raw.deadline, ...(raw.depends_on === undefined ? {} : {depends_on: raw.depends_on as "producer" | "user"}), ...(raw.wait_id === undefined ? {} : {wait_id: raw.wait_id}), ...(polling ? {polling} : {})};
+		} else return fail("continuation must be payload-free ready or a valid wait; unexpected continuation fields are not filler.");
 	}
-	if (status && continuation?.kind === "wait") return fail("status conflicts with continuation.wait. Choose one action.");
+	if (status && continuation) return fail("status conflicts with continuation.wait. Choose one action; a payload-free ready may accompany status as filler.");
 	if (!status && !continuation) return fail("Provide one lifecycle status or continuation.");
-	const allowed = status === "complete" ? ["completion_summary"]
-		: status === "blocked" ? ["reason", "attempted_actions", "suggested_action"]
-			: status === "paused" ? ["reason", "suggested_action"] : [];
+	const allowed = status === "complete" ? ["completion_summary"] : status === "blocked" ? ["reason", "attempted_actions", "suggested_action"] : status === "paused" ? ["reason", "suggested_action"] : [];
 	const supplied = [...Object.keys(strings).filter(key => key !== "status"), ...(attemptedActions.length ? ["attempted_actions"] : [])];
 	const conflicts = supplied.filter(key => !allowed.includes(key));
-	if (conflicts.length) return fail(`${status ? `status=${status}` : "continuation"} conflicts with ${conflicts.join(", ")}.`);
+	if (conflicts.length) return fail(`${status ? `status=${status}` : "continuation"} conflicts with ${conflicts.join(", ")}. Use only the fields for that action; empty strings and arrays may remain filler.`);
 	if ((status === "blocked" || status === "paused") && !strings.reason) return fail(`update_goal({ status: "${status}" }) requires a "reason" describing why work cannot continue.`);
 	if (status === "blocked" && !strings.suggested_action) return fail('update_goal({ status: "blocked" }) requires a suggested_action.');
-	if (continuation) return { ok: true, plan: { action: "continuation", continuation } };
-	if (status === "blocked") return { ok: true, plan: { action: "blocked", reason: strings.reason!, attemptedActions, suggestedAction: strings.suggested_action! } };
-	if (status === "paused") return { ok: true, plan: { action: "paused", reason: strings.reason!, suggestedAction: strings.suggested_action } };
-	return { ok: true, plan: { action: "complete", completionSummary: strings.completion_summary } };
+	if (continuation) return {ok: true, plan: {action: "continuation", continuation}};
+	if (status === "blocked") return {ok: true, plan: {action: "blocked", reason: strings.reason!, attemptedActions, suggestedAction: strings.suggested_action!}};
+	if (status === "paused") return {ok: true, plan: {action: "paused", reason: strings.reason!, suggestedAction: strings.suggested_action}};
+	return {ok: true, plan: {action: "complete", completionSummary: strings.completion_summary}};
 }

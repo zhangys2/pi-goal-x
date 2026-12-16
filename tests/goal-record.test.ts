@@ -10,7 +10,10 @@ import {
 	type GoalCreationConfig,
 	type GoalTaskList,
 } from "../extensions/goal-record.ts";
-import { parseGoalContentCached, serializeGoalFile } from "../extensions/storage/goal-files.ts";
+import { parseGoalFile, serializeGoalFile } from "../extensions/storage/goal-files.ts";
+import { writeFileSync } from "node:fs";
+import path from "node:path";
+import { removeDir, tempDir } from "./support/fs.ts";
 
 const baseConfig: GoalCreationConfig = {
 	objective: "=== Goal ===\nObjective: ship the refactor",
@@ -74,9 +77,14 @@ test("legacy review baselines migrate to the neutral work baseline field", () =>
 	assert.deepEqual(normalized?.taskList?.workBaseline, { revision: "list", untracked: {} });
 	assert.equal(JSON.stringify(normalized).includes("reviewBaseline"), false, "writes use the review-agnostic persisted field");
 	const serialized = serializeGoalFile(normalized!);
-	const roundTripped = parseGoalContentCached("legacy-baseline-roundtrip.md", 1, serialized.length, serialized);
-	assert.deepEqual(roundTripped?.taskList?.tasks[0]?.workBaseline, { revision: "abc", untracked: { "new.ts": "hash" } });
-	assert.deepEqual(roundTripped?.taskList?.workBaseline, { revision: "list", untracked: {} });
+	const dir = tempDir("goal-record-roundtrip-");
+	try {
+		const file = path.join(dir, "legacy-baseline-roundtrip.md");
+		writeFileSync(file, serialized);
+		const roundTripped = parseGoalFile(file);
+		assert.deepEqual(roundTripped?.taskList?.tasks[0]?.workBaseline, { revision: "abc", untracked: { "new.ts": "hash" } });
+		assert.deepEqual(roundTripped?.taskList?.workBaseline, { revision: "list", untracked: {} });
+	} finally { removeDir(dir); }
 });
 
 test("cloneGoal returns a detached usage object", () => {

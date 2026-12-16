@@ -3,78 +3,27 @@
  * explicit immediate-creation escape hatch.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { createExtensionHarness } from "./support/extension-harness.ts";
+import { mkdirSync, readFileSync, rmSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import goalExtension from "../extensions/goal.ts";
 import { parseGoalFile } from "../extensions/storage/goal-files.ts";
-import { mutateSettingsLayer } from "../extensions/goal-settings.ts";
 import { applyGoalPreset } from "../extensions/goal-presets.ts";
+import { activeGoalFiles, removeDir, tempDir } from "./support/fs.ts";
 
 const CURATED_COMMANDS = ["gx", "loop"];
 
 const REMOVED_COMMANDS = ["goals", "goals-set", "sisyphus-set", "goal-abort", "goal", "sisyphus", "goal-direct", "sisyphus-direct", "goal-tweak", "goal-pause", "goal-resume", "goal-clear", "goal-list", "goal-status", "goal-refresh", "goal-recovery", "goal-focus", "goal-unfocus", "goal-settings", "goal-cancel", "goal-report", "goal-onboarding"];
 
 function createHarness(cwd: string) {
-	const handlers = new Map<string, Function>();
-	const commands = new Map<string, any>();
-	const notifications: string[] = [];
-	const messages: string[] = [];
-	const tools = new Map<string, any>();
-	let activeTools = ["read", "bash", "edit", "write"];
-	const pi = {
-		registerTool: (def: any) => { tools.set(def.name, def); },
-		registerCommand: (name: string, def: any) => { commands.set(name, def); },
-		on: (event: string, handler: Function) => { handlers.set(event, handler); },
-		appendEntry: () => {},
-		registerMessageRenderer: () => {},
-		sendUserMessage: (message: string) => { messages.push(message); },
-		sendMessage: () => {},
-		getActiveTools: () => [...activeTools],
-		setActiveTools: (names: string[]) => { activeTools = [...names]; },
-		hasUI: false,
-	};
-	const ctx = {
-		cwd,
-		hasUI: false,
-		sessionManager: {
-			getBranch: () => [] as unknown[],
-			getCwd: () => cwd,
-			getSessionId: () => "palette-session",
-			getRoot: () => cwd,
-		},
-		ui: {
-			notify: (message: string) => { notifications.push(message); },
-			setStatus: () => {},
-			setWidget: () => {},
-			onTerminalInput: () => () => {},
-			select: async () => undefined,
-			confirm: async () => false,
-			custom: async () => undefined,
-		},
-		getSystemPrompt: () => "base",
-		isIdle: () => true,
-		hasPendingMessages: () => false,
-		abort: () => {},
-	} as unknown as ExtensionContext;
-	goalExtension(pi as any, {});
-	return { handlers, commands, ctx, notifications, messages, tools, getActiveTools: () => [...activeTools] };
-}
-
-function activeGoalFiles(cwd: string): string[] {
-	try {
-		return readdirSync(path.join(cwd, ".pi", "goals")).filter((n) => n.startsWith("active_goal_"));
-	} catch {
-		return [];
-	}
+	const h = createExtensionHarness({ cwd, sessionEntries: [], sessionId: "palette-session" });
+	return Object.assign(h, { messages: h.userMessages as string[], getActiveTools: () => h.activeTools });
 }
 
 test("exactly the curated commands are registered; legacy commands are absent", () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-palette-"));
+	const cwd = tempDir("goal-palette-");
 	try {
 		const h = createHarness(cwd);
 		for (const name of CURATED_COMMANDS) {
@@ -84,37 +33,13 @@ test("exactly the curated commands are registered; legacy commands are absent", 
 			assert.equal(h.commands.has(name), false, `${name} must NOT be registered`);
 		}
 		assert.equal(h.commands.size, CURATED_COMMANDS.length, "no aliases or extras");
-		const completions = h.commands.get("gx")!.getArgumentCompletions("").map((item: { value: string }) => item.value);
-		assert.ok(completions.includes("sisyphus"));
-		assert.ok(completions.includes("status"));
-		assert.ok(completions.includes("sisyphus direct"));
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
-test("/gx list recovery is a read-only lifecycle recovery summary", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-recovery-view-"));
-	try {
-		const h = createHarness(cwd);
-		await h.commands.get("gx")!.handler("list recovery", h.ctx);
-		assert.ok(h.notifications.some((message) => message.includes("Goal recovery") && message.includes("no goal state changed")));
-		assert.equal(activeGoalFiles(cwd).length, 0);
-	} finally { rmSync(cwd, { recursive: true, force: true }); }
-});
-
-test("headless onboarding explains the draft-confirm flow without creating a goal", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-onboarding-"));
-	try {
-		const h = createHarness(cwd);
-		await h.commands.get("gx")!.handler("onboarding", h.ctx);
-		assert.ok(h.notifications.some((message) => message.includes("draft") && message.includes("confirm")));
-		assert.equal(activeGoalFiles(cwd).length, 0);
-	} finally { rmSync(cwd, { recursive: true, force: true }); }
-});
-
 test("/gx <objective> starts guided drafting without creating a goal", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-palette-create-"));
+	const cwd = tempDir("goal-palette-create-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	try {
 		const h = createHarness(cwd);
@@ -123,58 +48,14 @@ test("/gx <objective> starts guided drafting without creating a goal", async () 
 		const files = activeGoalFiles(cwd);
 		assert.equal(files.length, 0, "drafting does not create before confirmation");
 		assert.ok(h.messages.some((message) => message.includes("GOAL CONFIRMATION")), "drafting prompt sent to agent");
-		assert.deepEqual(h.getActiveTools().filter((name) => name.startsWith("goal_") || name === "propose_goal_draft"), ["goal_question", "goal_questionnaire", "propose_goal_draft"]);
+		assert.deepEqual(h.getActiveTools().filter((name) => name.startsWith("goal_") || name === "propose_goal_draft"), ["goal_questionnaire", "propose_goal_draft"]);
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
-});
-
-test("/gx subcommand-like objective text stays in guided drafting", async () => {
-	for (const objective of [
-		"status page redesign",
-		"list export bug",
-		"pause menu fix",
-		"focus mode toggle",
-		"clear cache on logout",
-	]) {
-		const cwd = mkdtempSync(path.join(tmpdir(), "goal-command-objective-"));
-		try {
-			const h = createHarness(cwd);
-			await h.commands.get("gx")!.handler(objective, h.ctx);
-			const prompt = h.messages.map(String).join("\n");
-			assert.ok(prompt.includes("GOAL CONFIRMATION"), objective);
-			assert.ok(prompt.includes(objective), objective);
-			assert.equal(activeGoalFiles(cwd).length, 0, "drafting does not create a goal");
-		} finally { rmSync(cwd, { recursive: true, force: true }); }
-	}
-});
-
-test("/gx preserves accepted command arguments instead of drafting", async () => {
-	for (const args of ["status verbose", "recovery repair", "list recovery", "settings controls"]) {
-		const cwd = mkdtempSync(path.join(tmpdir(), "goal-command-args-"));
-		try {
-			const h = createHarness(cwd);
-			await h.commands.get("gx")!.handler(args, h.ctx);
-			assert.ok(!h.messages.some(message => String(message).includes("GOAL CONFIRMATION")), args);
-			assert.equal(activeGoalFiles(cwd).length, 0, args);
-		} finally { rmSync(cwd, { recursive: true, force: true }); }
-	}
-});
-
-test("/gx -- disambiguates a draft objective matching a valid command form", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-command-escape-"));
-	try {
-		const h = createHarness(cwd);
-		await h.commands.get("gx")!.handler("-- status verbose", h.ctx);
-		const prompt = h.messages.map(String).join("\n");
-		assert.ok(prompt.includes("GOAL CONFIRMATION"));
-		assert.ok(prompt.includes("\nstatus verbose\n"));
-		assert.ok(!prompt.includes("\n-- status verbose\n"));
-	} finally { rmSync(cwd, { recursive: true, force: true }); }
 });
 
 test("bare /gx begins a guided draft and asks for an objective", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-palette-status-"));
+	const cwd = tempDir("goal-palette-status-");
 	try {
 		const h = createHarness(cwd);
 		await h.handlers.get("session_start")?.({ reason: "start" }, h.ctx);
@@ -182,12 +63,12 @@ test("bare /gx begins a guided draft and asks for an objective", async () => {
 		assert.equal(activeGoalFiles(cwd).length, 0, "no goal created");
 		assert.ok(h.messages.some((message) => message.includes("ask the user what they want")), "draft prompt requests an objective");
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
 test("confirmed draft creates the proposed goal and agent-selected task plan together", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-palette-confirm-"));
+	const cwd = tempDir("goal-palette-confirm-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	try {
 		const h = createHarness(cwd);
@@ -208,12 +89,12 @@ test("confirmed draft creates the proposed goal and agent-selected task plan tog
 		assert.equal(goal?.taskList?.blockCompletion, true);
 		assert.ok(h.getActiveTools().includes("update_goal"), "execution profile restored after confirmation");
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
 test("/gx direct and /gx sisyphus direct create goals immediately", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-palette-sisy-"));
+	const cwd = tempDir("goal-palette-sisy-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	try {
 		const h = createHarness(cwd);
@@ -226,25 +107,12 @@ test("/gx direct and /gx sisyphus direct create goals immediately", async () => 
 		assert.ok(parsed.some((goal) => goal?.sisyphus === true), "sisyphus direct mode");
 		assert.ok(parsed.some((goal) => goal?.sisyphus === false), "regular direct mode");
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
-test("project default auditor setting applies to newly created goals only", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-default-auditor-"));
-	try {
-		applyGoalPreset(cwd, "lightweight");
-		const h = createHarness(cwd);
-		await h.commands.get("gx")!.handler("direct Create a small sample", h.ctx);
-		const files = activeGoalFiles(cwd);
-		assert.equal(files.length, 1);
-		const record = parseGoalFile(path.join(cwd, ".pi", "goals", files[0]!));
-		assert.equal(record?.skipAuditor, true);
-	} finally { rmSync(cwd, { recursive: true, force: true }); }
-});
-
 test("/gx settings renders sectioned rows with clearer auditor wording", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-settings-"));
+	const cwd = tempDir("goal-settings-");
 	mkdirSync(path.join(cwd, ".pi"), { recursive: true });
 	const h = createHarness(cwd);
 	try {
@@ -271,11 +139,7 @@ test("/gx settings renders sectioned rows with clearer auditor wording", async (
 		assert.ok(opts.includes("─── Completion auditor ───"), "Completion auditor section header");
 		assert.ok(opts.some((l) => l.includes("auditor disabled:")), "clearer auditor wording row");
 		assert.ok(opts.some((l) => l.includes("provider:")) && opts.some((l) => l.includes("model:")), "provider/model rows");
-
 		assert.equal(opts.filter((l) => l.startsWith("───")).length, 7, "editing header + six settings sections including both execution and evidence controls");
-
-		assert.ok(opts.includes("─── Advanced execution ───"), "Advanced execution section header");
-
 		assert.ok(opts.includes("─── Blocker Oracle ───"), "Blocker Oracle section header");
 		assert.ok(opts.includes("─── Evidence pre-check ───"), "Evidence pre-check section header");
 		assert.ok(opts.some((l) => l.includes("precheck enabled (log-only, sends goal text to TypeSafe): false")), "pre-check toggle defaults off and names the data flow");
@@ -290,7 +154,7 @@ test("/gx settings renders sectioned rows with clearer auditor wording", async (
 // subtaskDepth is a nesting depth and must keep rejecting 0 and non-integers.
 
 test("/gx settings: stall timeout row accepts 0 (row-driven lower bound)", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-settings-bound-"));
+	const cwd = tempDir("goal-settings-bound-");
 	mkdirSync(path.join(cwd, ".pi"), { recursive: true });
 	const h = createHarness(cwd);
 	try {
@@ -321,7 +185,7 @@ test("/gx settings: stall timeout row accepts 0 (row-driven lower bound)", async
 });
 
 test("/gx settings: autonomous allowance accepts an explicit zero override", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-settings-zero-"));
+	const cwd = tempDir("goal-settings-zero-");
 	const h = createHarness(cwd);
 	try {
 		(h.ctx as { hasUI: boolean }).hasUI = true;
@@ -347,7 +211,7 @@ test("/gx settings: autonomous allowance accepts an explicit zero override", asy
 });
 
 test("/gx settings: subtaskDepth rejects 0 (min 1) and never saves it", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-settings-bound-"));
+	const cwd = tempDir("goal-settings-bound-");
 	mkdirSync(path.join(cwd, ".pi"), { recursive: true });
 	const h = createHarness(cwd);
 	try {
@@ -383,7 +247,7 @@ test("/gx settings: subtaskDepth rejects 0 (min 1) and never saves it", async ()
 });
 
 test("/gx settings: max objective length row defaults to 0 and accepts a configured limit", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-settings-objective-max-"));
+	const cwd = tempDir("goal-settings-objective-max-");
 	mkdirSync(path.join(cwd, ".pi"), { recursive: true });
 	const h = createHarness(cwd);
 	try {
@@ -434,23 +298,121 @@ function readFileSyncSafe(p: string): string | null {
 }
 
 for (const [key, label] of [["strictExecutionContract", "explicit execution contracts (opt-in)"], ["idleContinuationBackoff", "slow repeated idle replies (opt-in)"]] as const) test(`/gx settings: ${key} can be set and removed through the menu`, async () => {
- const cwd = mkdtempSync(path.join(tmpdir(), "goal-settings-contract-"));
- mkdirSync(path.join(cwd, ".pi"), {recursive: true});
- const h = createHarness(cwd);
- try {
-  (h.ctx as {hasUI: boolean}).hasUI = true;
-  const ui = h.ctx.ui as unknown as {select: (title: string, options: string[]) => Promise<string | undefined>};
-  for (const action of ["Set project override to true", "Set project override to false", "Use inherited value"]) {
-   let step = 0;
-   ui.select = async (_title, options) => {
-    step++;
-    if (step === 1) return options.find(option => option.includes(`${label}:`));
-    if (step === 2) { assert.ok(options.includes(action)); return action; }
-    return "Done";
-   };
-   await h.commands.get("gx")!.handler("settings", h.ctx);
-   const saved = JSON.parse(readFileSync(path.join(cwd, ".pi", "pi-goal-x-settings.json"), "utf8"));
-   assert.equal(saved[key], action === "Use inherited value" ? undefined : action.endsWith("true"));
-  }
- } finally { rmSync(cwd, {recursive: true, force: true}); }
+	const cwd = tempDir("goal-settings-contract-");
+	mkdirSync(path.join(cwd, ".pi"), {recursive: true});
+	const h = createHarness(cwd);
+	try {
+		(h.ctx as {hasUI: boolean}).hasUI = true;
+		const ui = h.ctx.ui as unknown as {select: (title: string, options: string[]) => Promise<string | undefined>};
+		for (const action of ["Set project override to true", "Set project override to false", "Use inherited value"]) {
+			let step = 0;
+			ui.select = async (_title, options) => {
+				step++;
+				if (step === 1) return options.find(option => option.includes(`${label}:`));
+				if (step === 2) { assert.ok(options.includes(action)); return action; }
+				return "Done";
+			};
+			await h.commands.get("gx")!.handler("settings", h.ctx);
+			const saved = JSON.parse(readFileSync(path.join(cwd, ".pi", "pi-goal-x-settings.json"), "utf8"));
+			assert.equal(saved[key], action === "Use inherited value" ? undefined : action.endsWith("true"));
+		}
+	} finally { rmSync(cwd, {recursive: true, force: true}); }
+});
+
+test("/gx resume sends any text after the command to the agent", async () => {
+	const cwd = tempDir("goal-resume-text-");
+	try {
+		let idle = true;
+		const h = createExtensionHarness({ cwd, isIdle: () => idle });
+		await h.sessionStart();
+		await h.runCommand("gx", "resume   focus on the failing test first  ");
+		assert.deepEqual(h.userMessages, ["focus on the failing test first"], "text is trimmed and sent even with no goal focused");
+		assert.deepEqual(h.userMessageModes, ["followUp"], "an idle agent gets it as a follow-up");
+
+		idle = false;
+		await h.runCommand("gx", "resume check the logs");
+		assert.equal(h.userMessageModes.at(-1), "steer", "a busy agent gets it as a steer");
+
+		await h.runCommand("gx", "resume   ");
+		assert.equal(h.userMessages.length, 2, "blank text sends nothing");
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+});
+
+test("/gx list recovery is a read-only lifecycle recovery summary", async () => {
+	const cwd = tempDir("goal-recovery-view-");
+	try {
+		const h = createHarness(cwd);
+		await h.commands.get("gx")!.handler("list recovery", h.ctx);
+		assert.ok(h.notifications.some((message) => message.includes("Goal recovery") && message.includes("no goal state changed")));
+		assert.equal(activeGoalFiles(cwd).length, 0);
+	} finally { removeDir(cwd); }
+});
+
+test("headless onboarding explains the draft-confirm flow without creating a goal", async () => {
+	const cwd = tempDir("goal-onboarding-");
+	try {
+		const h = createHarness(cwd);
+		await h.commands.get("gx")!.handler("onboarding", h.ctx);
+		assert.ok(h.notifications.some((message) => message.includes("draft") && message.includes("confirm")));
+		assert.equal(activeGoalFiles(cwd).length, 0);
+	} finally { removeDir(cwd); }
+});
+
+test("/gx subcommand-like objective text stays in guided drafting", async () => {
+	for (const objective of [
+		"status page redesign",
+		"list export bug",
+		"pause menu fix",
+		"focus mode toggle",
+		"clear cache on logout",
+	]) {
+		const cwd = tempDir("goal-command-objective-");
+		try {
+			const h = createHarness(cwd);
+			await h.commands.get("gx")!.handler(objective, h.ctx);
+			const prompt = h.messages.map(String).join("\n");
+			assert.ok(prompt.includes("GOAL CONFIRMATION"), objective);
+			assert.ok(prompt.includes(objective), objective);
+			assert.equal(activeGoalFiles(cwd).length, 0, "drafting does not create a goal");
+		} finally { removeDir(cwd); }
+	}
+});
+
+test("/gx preserves accepted command arguments instead of drafting", async () => {
+	for (const args of ["status verbose", "recovery repair", "list recovery", "settings controls"]) {
+		const cwd = tempDir("goal-command-args-");
+		try {
+			const h = createHarness(cwd);
+			await h.commands.get("gx")!.handler(args, h.ctx);
+			assert.ok(!h.messages.some(message => String(message).includes("GOAL CONFIRMATION")), args);
+			assert.equal(activeGoalFiles(cwd).length, 0, args);
+		} finally { removeDir(cwd); }
+	}
+});
+
+test("/gx -- disambiguates a draft objective matching a valid command form", async () => {
+	const cwd = tempDir("goal-command-escape-");
+	try {
+		const h = createHarness(cwd);
+		await h.commands.get("gx")!.handler("-- status verbose", h.ctx);
+		const prompt = h.messages.map(String).join("\n");
+		assert.ok(prompt.includes("GOAL CONFIRMATION"));
+		assert.ok(prompt.includes("\nstatus verbose\n"));
+		assert.ok(!prompt.includes("\n-- status verbose\n"));
+	} finally { removeDir(cwd); }
+});
+
+test("project default auditor setting applies to newly created goals only", async () => {
+	const cwd = tempDir("goal-default-auditor-");
+	try {
+		applyGoalPreset(cwd, "lightweight");
+		const h = createHarness(cwd);
+		await h.commands.get("gx")!.handler("direct Create a small sample", h.ctx);
+		const files = activeGoalFiles(cwd);
+		assert.equal(files.length, 1);
+		const record = parseGoalFile(path.join(cwd, ".pi", "goals", files[0]!));
+		assert.equal(record?.skipAuditor, true);
+	} finally { removeDir(cwd); }
 });

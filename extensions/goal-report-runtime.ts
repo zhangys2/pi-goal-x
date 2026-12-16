@@ -6,9 +6,9 @@
 
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import type { GoalCore } from "./goal-state.ts";
+import type { GoalFocusedGoalAccess } from "./goal-core-types.ts";
 import { goalActivityEvents } from "./goal-ledger.ts";
-import { loadGoalSettings } from "./goal-settings.ts";
+import { loadGoalSettings } from "./settings/resolve.ts";
 import { gitTaskChangedFiles } from "./goal-task-runtime.ts";
 import { findTaskInTree } from "./goal-policy.ts";
 import { buildGoalReportModel } from "./goal-report-model.ts";
@@ -22,7 +22,7 @@ export function forgetGoalReportRevision(goalId?: string): void {
 }
 
 /** Regenerates unconditionally; returns the written path, or undefined when disabled or there is no goal. */
-export function regenerateGoalReport(core: GoalCore, ctx: ExtensionContext): string | undefined {
+export function regenerateGoalReport(core: GoalFocusedGoalAccess, ctx: ExtensionContext): string | undefined {
 	const goal = core.state.goal;
 	if (!goal || loadGoalSettings(ctx.cwd).disableGoalReport) return undefined;
 	const now = Date.now();
@@ -44,7 +44,7 @@ export function regenerateGoalReport(core: GoalCore, ctx: ExtensionContext): str
 }
 
 /** Called at turn end: writes only when the focused goal changed since the last report. */
-export function regenerateGoalReportIfChanged(core: GoalCore, ctx: ExtensionContext): void {
+export function regenerateGoalReportIfChanged(core: GoalFocusedGoalAccess, ctx: ExtensionContext): void {
 	const goal = core.state.goal;
 	if (!goal) return;
 	if (reportedRevisions.get(goal.id) === (goal.revision ?? 0)) return;

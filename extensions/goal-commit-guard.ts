@@ -8,7 +8,7 @@
 import { execFileSync } from "node:child_process";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import type { GoalCore } from "./goal-state.ts";
+import type { GoalFocusedGoalAccess } from "./goal-core-types.ts";
 import { BASELINE_STASH_MESSAGE, RUNTIME_STATE_PATHSPECS } from "./goal-task-runtime.ts";
 import type { GoalWorkBaseline } from "./goal-record.ts";
 
@@ -65,7 +65,7 @@ export function clearCommitGuardAsk(goalId: string | null | undefined): void {
 	}
 }
 
-export function commitGuardBlockReason(core: GoalCore, ctx: ExtensionContext, command: string): string | undefined {
+export function commitGuardBlockReason(core: GoalFocusedGoalAccess, ctx: ExtensionContext, command: string): string | undefined {
 	const goal = core.state.goal;
 	if (!goal || goal.status !== "active" || answeredGoalIds.has(goal.id)) return undefined;
 	if (!commandCommitsEverything(command)) return undefined;

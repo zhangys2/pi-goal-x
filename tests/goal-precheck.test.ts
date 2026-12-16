@@ -16,7 +16,8 @@ import { buildPrecheckRequest, runEvidencePrecheck, type PrecheckOutcome } from 
 import { createGoal, goalFocusDetails, type GoalRecord, type GoalTask } from "../extensions/goal-record.ts";
 import { writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 import { goalLedgerPath } from "../extensions/goal-ledger.ts";
-import { invalidateGoalSettingsCache, loadGoalSettings, loadSettingsSnapshot } from "../extensions/goal-settings.ts";
+import { invalidateGoalSettingsCache } from "../extensions/settings/files.ts";
+import { loadGoalSettings, loadSettingsSnapshot } from "../extensions/settings/resolve.ts";
 
 const SETTINGS = { enabled: true, model: "jev-1.13.0", rejectBelow: 0.15 };
 const ENV = { TYPESAFE_API_KEY: "test-key" };
@@ -155,7 +156,7 @@ test("precheck settings default off and layer project over global", () => {
 
 // ── completion flow ──────────────────────────────────────────────────────────
 
-function createHarness(cwd: string, goalId: string, deps: Record<string, unknown>) {
+async function createHarness(cwd: string, goalId: string, deps: Record<string, unknown>) {
 	const handlers = new Map<string, Function>();
 	const tools = new Map<string, ToolDefinition>();
 	let activeTools = ["read", "bash", "edit", "write"];
@@ -181,7 +182,7 @@ function createHarness(cwd: string, goalId: string, deps: Record<string, unknown
 		hasPendingMessages: () => false,
 		abort: () => {},
 	} as unknown as ExtensionContext;
-	goalExtension(pi as any, deps as any);
+	await goalExtension(pi as any, deps as any);
 	return { handlers, tools, ctx };
 }
 
@@ -192,7 +193,7 @@ async function completeOnce(settings: Record<string, unknown>, precheckOutcome: 
 	const goal = writeActiveGoalFile({ cwd }, goalWith([task("a")]));
 	const precheckCalls: unknown[] = [];
 	const auditorCalls: any[] = [];
-	const h = createHarness(cwd, goal.id, {
+	const h = await createHarness(cwd, goal.id, {
 		runCompletionAuditor: async (args: any) => { auditorCalls.push(args); return { approved: true, disapproved: false, output: "ok\n<approved/>", model: "mock" }; },
 		runEvidencePrecheck: async (args: unknown) => { precheckCalls.push(args); return precheckOutcome; },
 	});
@@ -203,7 +204,7 @@ async function completeOnce(settings: Record<string, unknown>, precheckOutcome: 
 	try { events = readFileSync(goalLedgerPath({ cwd }), "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l)); } catch {}
 	const activeFiles = readdirSync(path.join(cwd, ".pi", "goals")).filter((n) => n.startsWith("active_goal_"));
 	rmSync(cwd, { recursive: true, force: true });
-	const text = (result.content?.[0]?.text as string).replace(/active_goal_\S+\.md/g, "<goal-file>");
+	const text = String(result.content?.[0]?.text ?? "").replace(/active_goal_\S+\.md/g, "<goal-file>");
 	return { text, events, precheckCalls, auditorCalls, activeFiles, terminate: result.terminate };
 }
 

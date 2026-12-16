@@ -10,7 +10,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 
-import type { GoalCore } from "./goal-state.ts";
+import type { GoalModalAccess } from "./goal-core-types.ts";
 
 /** Runtime state paths, each with a sample path that `git check-ignore` can match. */
 const RUNTIME_STATE = [
@@ -113,7 +113,7 @@ const SKIP_CHOICE = "Skip (change nothing)";
 const offeredRepos = new Set<string>();
 
 /** Asks at most once per session per repository, and never writes without an explicit choice. */
-export async function offerProjectOrchestrationSetup(core: GoalCore, ctx: ExtensionContext): Promise<void> {
+export async function offerProjectOrchestrationSetup(core: GoalModalAccess, ctx: ExtensionContext): Promise<void> {
 	const found = detectProjectOrchestration(ctx.cwd);
 	if (!found || found.unignored.length === 0) return;
 	const repoKey = `${ignoreFilePath(ctx.cwd, "gitignore")}|${found.prefix}`;
@@ -124,12 +124,12 @@ export async function offerProjectOrchestrationSetup(core: GoalCore, ctx: Extens
 		ctx.ui.notify(`${description}\nNo changes were made.`, "info");
 		return;
 	}
-	core.enterGoalModal();
+	core.state.enterModal();
 	let choice: string | undefined;
 	try {
 		choice = await ctx.ui.select(`${description}\n\nAdd ignore rules for the missing paths?`, [EXCLUDE_CHOICE, GITIGNORE_CHOICE, SKIP_CHOICE]);
 	} finally {
-		core.exitGoalModal();
+		core.state.exitModal();
 	}
 	const destination: IgnoreDestination | undefined = choice === EXCLUDE_CHOICE ? "exclude" : choice === GITIGNORE_CHOICE ? "gitignore" : undefined;
 	if (!destination) {

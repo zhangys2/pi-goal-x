@@ -7,8 +7,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 
-import { displayObjectiveTitle, formatDuration, formatTokenValue, truncateText } from "./goal-core.ts";
-import { atomicWriteGoalFile, GOALS_DIR } from "./storage/goal-files.ts";
+import { displayObjectiveTitle, formatDuration, formatTokenValue, truncateText } from "./goal-display.ts";
+import { GOALS_DIR, writeGoalArtifactFile } from "./storage/goal-files.ts";
 import type { GoalReportModel, ReportTaskNode, ReportTaskState } from "./goal-report-model.ts";
 
 export const REPORTS_DIR = `${GOALS_DIR}/reports`;
@@ -212,6 +212,6 @@ export function writeGoalReport(ctx: { cwd: string }, model: GoalReportModel, op
 	// resolveGoalPath resolves the file against cwd and uses the root only for
 	// containment, so the third argument is the full project-relative path.
 	const relPath = `${dir}/${reportFileName(model.goalId, model.createdAt)}`;
-	atomicWriteGoalFile(ctx, dir, relPath, renderGoalReport(model, options));
+	writeGoalArtifactFile(ctx, dir, relPath, renderGoalReport(model, options));
 	return relPath;
 }

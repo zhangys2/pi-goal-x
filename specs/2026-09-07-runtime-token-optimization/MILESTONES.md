@@ -30,3 +30,7 @@ Merging upstream main into the fork kept upstream's `baseline-main.json`, which 
 ## Context baseline re-measure after merging upstream 0.32.3 (2026-10-03)
 
 Upstream 0.32 removed the `next_action` field from ready continuations and stopped reporting an unlimited run allowance, which shrinks the tool schema and the goal prompt. The fork's `depends_on` wait parameter, wait-notice and task-review additions stay. The baseline was regenerated with `npm run context:measure` on Linux, the CI platform. The semantic gates and provider cross-checks pass unchanged.
+
+## Context baseline re-measure after merging upstream 0.36.4 (2026-12-16)
+
+Upstream's refactored tool schemas, task and drafting prompt text, and hidden context-display defaults combine with the fork's `/gx` command hints, wait dependencies, task checks, worker integration, report, measurements and log-only evidence pre-check. The merged 24-fixture request shapes differ from both earlier baselines, so `baseline-main.json` was regenerated with `npm run context:measure` on Linux; `npm run context:gate` passes against the merged code. The separate cache gate baseline is repinned in a follow-up commit because the fork intentionally changes the immutable prompt prefix (`/gx` references and fork schema text).

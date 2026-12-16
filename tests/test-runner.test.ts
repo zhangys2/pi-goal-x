@@ -14,6 +14,8 @@ function fixture(t: TestContext) {
 	mkdirSync(scripts);
 	const runner = path.join(scripts, "run-unit-tests.mjs");
 	copyFileSync(new URL("../scripts/run-unit-tests.mjs", import.meta.url), runner);
+	copyFileSync(new URL("../scripts/affected-tests.mjs", import.meta.url), path.join(scripts, "affected-tests.mjs"));
+	copyFileSync(new URL("../scripts/ci-scope.mjs", import.meta.url), path.join(scripts, "ci-scope.mjs"));
 	writeFileSync(path.join(scripts, "test-adapter-hooks.mjs"), "");
 	writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
 	const manifest = { version: 1, unitFiles: [] as string[], integrationFiles: [] as string[], e2eFiles: [] as string[] };

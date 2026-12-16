@@ -6,27 +6,20 @@
  * conflict-safe scoped mutation, and fault behavior.
  */
 
+import { skipWhenRoot } from "./support/permissions.ts";
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
-import * as os from "node:os";
 import * as path from "node:path";
 
-import {
-	resolveAgentDir,
-	goalGlobalSettingsPath,
-	goalSettingsPath,
-	loadGoalSettings,
-	loadSettingsSnapshot,
-	readSettingsLayer,
-	mutateSettingsLayer,
-	SettingsMutationError,
-	invalidateGoalSettingsCache,
-	type SettingsScope,
-} from "../extensions/goal-settings.ts";
+import { type SettingsScope } from "../extensions/settings/schema.ts";
+import { resolveAgentDir, goalGlobalSettingsPath, goalSettingsPath, readSettingsLayer, invalidateGoalSettingsCache } from "../extensions/settings/files.ts";
+import { loadGoalSettings, loadSettingsSnapshot } from "../extensions/settings/resolve.ts";
+import { mutateSettingsLayer, SettingsMutationError } from "../extensions/settings/mutate.ts";
+import { tempDir } from "./support/fs.ts";
 
 function withTempDir(fn: (dir: string) => void): void {
-	const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "goal-layered-")));
+	const dir = fs.realpathSync(tempDir("goal-layered-"));
 	try {
 		fn(dir);
 	} finally {
@@ -61,6 +54,29 @@ describe("path resolution", () => {
 });
 
 describe("layering matrix", () => {
+	it("context display defaults off and preserves both values, provenance and override removal", () => {
+		withTempDir(dir => {
+			const env = {PI_GOAL_GLOBAL_SETTINGS_FILE: path.join(dir, "global.json")};
+			const change = (scope: SettingsScope, op: "set" | "unset", value?: unknown) => mutateSettingsLayer({scope, cwd: dir, env, mutation: op === "set" ? {op, path: ["showContextUsage"], value} : {op, path: ["showContextUsage"]}});
+			assert.equal(loadGoalSettings(dir, env).showContextUsage, false);
+			for (const value of [false, true]) {
+				change("global", "set", value);
+				assert.equal(loadGoalSettings(dir, env).showContextUsage, value);
+				assert.equal(loadSettingsSnapshot(dir, env).provenance.get("showContextUsage")?.source, "global");
+				change("project", "set", !value);
+				assert.equal(loadGoalSettings(dir, env).showContextUsage, !value);
+				assert.equal(loadSettingsSnapshot(dir, env).provenance.get("showContextUsage")?.source, "project");
+				const bytes = fs.readFileSync(goalSettingsPath(dir, env), "utf8");
+				assert.equal(JSON.parse(bytes).showContextUsage, !value);
+				for (const invalid of [1, null, "off"]) assert.throws(() => change("project", "set", invalid), SettingsMutationError);
+				assert.equal(fs.readFileSync(goalSettingsPath(dir, env), "utf8"), bytes);
+				change("project", "unset");
+				assert.equal(loadGoalSettings(dir, env).showContextUsage, value);
+			}
+			change("global", "unset");
+			assert.equal(loadGoalSettings(dir, env).showContextUsage, false);
+		});
+	});
 	it("idle backoff defaults off and preserves explicit project false, inheritance and reopen", () => {
 		withTempDir(dir => {
 			const env = { PI_GOAL_GLOBAL_SETTINGS_FILE: path.join(dir, "global.json") };
@@ -245,7 +261,7 @@ describe("scoped mutation", () => {
 		});
 	});
 
-	it("failed write preserves the original file (fault injection)", { skip: process.platform === "win32" }, () => {
+	it("failed write preserves the original file (fault injection)", skipWhenRoot, () => {
 		withTempDir((dir) => {
 			const env = { PI_GOAL_GLOBAL_SETTINGS_FILE: path.join(dir, "g.json") };
 			const target = scopeTarget(dir, "global");
@@ -268,22 +284,13 @@ describe("scoped mutation", () => {
 		});
 	});
 
-	it("refuses a symlink target", (t) => {
+	it("refuses a symlink target", () => {
 		withTempDir((dir) => {
 			const env = { PI_GOAL_GLOBAL_SETTINGS_FILE: path.join(dir, "g.json") };
 			const real = path.join(dir, "real.json");
 			const link = path.join(dir, "g.json");
 			writeJson(real, {});
-			try {
-				fs.symlinkSync(real, link);
-			} catch (error) {
-				const code = (error as NodeJS.ErrnoException).code;
-				if (code === "EPERM" || code === "EACCES" || code === "ENOTSUP") {
-					t.skip(`symlinks are unavailable in this environment (${code})`);
-					return;
-				}
-				throw error;
-			}
+			fs.symlinkSync(real, link);
 			invalidateGoalSettingsCache();
 			assert.throws(
 				() => mutateSettingsLayer({ scope: "global", cwd: dir, env, mutation: { op: "set", path: ["model"], value: "m" } }),

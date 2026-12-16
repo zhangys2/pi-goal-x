@@ -5,7 +5,8 @@ import path from "node:path";
 import test from "node:test";
 import { applyGoalPreset } from "../extensions/goal-presets.ts";
 import { formatGoalMeasurements, readGoalMeasurements, recordGoalMeasurements, resetGoalMeasurements } from "../extensions/goal-measurements.ts";
-import { loadGoalSettings, loadSettingsSnapshot, mutateSettingsLayer } from "../extensions/goal-settings.ts";
+import { loadGoalSettings, loadSettingsSnapshot } from "../extensions/settings/resolve.ts";
+import { mutateSettingsLayer } from "../extensions/settings/mutate.ts";
 import type { GoalLedgerEvent } from "../extensions/goal-ledger.ts";
 
 function temp(): string { return mkdtempSync(path.join(tmpdir(), "goal-improvements-")); }
