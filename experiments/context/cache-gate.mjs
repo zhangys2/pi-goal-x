@@ -11,8 +11,9 @@ const root=fileURLToPath(new URL('../../',import.meta.url));
 // The payload every later change is compared against. Move it only when a
 // change to the cached prompt is intended and reviewed. Last moved for the
 // fixed tool list (#126), task snapshots (#108) and the smaller drafting
-// tools; before that, 0.34.0.
-const ref='4883b97c03dac81316206af7e7c567af4ba9e3ff';
+// tools; before that, 0.34.0. Repinned after merging upstream 0.36.4 with the
+// fork's /gx command namespace and schema additions (3032299).
+const ref='30322994330c043605f97fa4edfc36519491037f';
 const output=process.env.PI_GOAL_CACHE_REPORT_DIR??mkdtempSync(path.join(tmpdir(),'goal-cache-evidence-'));
 mkdirSync(output,{recursive:true});
 const baselineRoot=mkdtempSync(path.join(tmpdir(),'goal-cache-baseline-'));
