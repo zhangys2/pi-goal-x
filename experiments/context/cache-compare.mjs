@@ -22,8 +22,21 @@ export function summarize(payload, transients=[]) {
   for(const [key, child] of Object.entries(value)) visit(child,[...trail,key]);
  }
  visit(payload);
+ const systemMessages=blocks.filter(b=>b.role==='system'||b.role==='developer');
  return {
-  immutable:digest({system:payload.system,instructions:payload.instructions,systemMessages:blocks.filter(b=>b.role==='system'||b.role==='developer'),tools:payload.tools}),
+  immutable:digest({system:payload.system,instructions:payload.instructions,systemMessages,tools:payload.tools}),
+  immutableParts:{
+   system:digest(payload.system ?? null),
+   instructions:digest(payload.instructions ?? null),
+   systemMessages:digest(systemMessages),
+   tools:digest(payload.tools ?? null),
+  },
+  immutablePartBytes:{
+   system:Buffer.byteLength(JSON.stringify(payload.system ?? null)),
+   instructions:Buffer.byteLength(JSON.stringify(payload.instructions ?? null)),
+   systemMessages:Buffer.byteLength(JSON.stringify(systemMessages)),
+   tools:Buffer.byteLength(JSON.stringify(payload.tools ?? null)),
+  },
   options:digest(Object.fromEntries(Object.entries(payload).filter(([k])=>!['system','instructions','tools','messages','input'].includes(k)))),
   blocks:blocks.map(block=>({hash:digest(block),bytes:Buffer.byteLength(JSON.stringify(block)),raw:block,...(textBlock(block)===undefined?{}:{text:textBlock(block)})})),
   bytes:Buffer.byteLength(JSON.stringify(payload)), markers,
@@ -31,10 +44,15 @@ export function summarize(payload, transients=[]) {
 }
 
 /** No payload normalization: a permitted display delta must match an exact block. */
-export function compareReports(baseline, candidate) {
+export function compareReports(baseline, candidate, approvedImmutableParts=[], approvedLiveBlocks=[]) {
  assert.equal(candidate.version,baseline.version);
  assert.ok(baseline.rows.length>0,'empty baseline');
  assert.deepEqual(candidate.rows.map(r=>r.id),baseline.rows.map(r=>r.id),'missing/reordered scenario');
+ const approvals=new Map(approvedImmutableParts.map(item=>[`${item.component}:${item.from}->${item.to}`,item]));
+ const liveApprovals=new Map(approvedLiveBlocks.map(item=>[`${item.from}->${item.to}`,item]));
+ const appliedImmutableApprovals=new Map();
+ const appliedLiveApprovals=new Map();
+ const immutableComponentNames=['system','instructions','systemMessages','tools'];
  if(baseline.corpus) {
   assert.equal(candidate.corpus.transitions,baseline.corpus.transitions);
   assert.ok(candidate.corpus.breaks<=baseline.corpus.breaks,'retention reset frequency got worse');
@@ -49,7 +67,24 @@ export function compareReports(baseline, candidate) {
  const differences=[];
  for(let i=0;i<baseline.rows.length;i++) {
   const a=baseline.rows[i], b=candidate.rows[i];
-  assert.equal(b.immutable,a.immutable,`${b.id}: immutable prefix changed`);
+  let approvedPrefixGrowth=0;
+  let approvedLiveGrowth=0;
+  let approvedSystemBlockChange=false;
+  if (a.immutableParts && b.immutableParts) {
+   const changedParts=immutableComponentNames.filter(component=>a.immutableParts[component]!==b.immutableParts[component]);
+   approvedSystemBlockChange=changedParts.includes('systemMessages');
+   if (changedParts.length===0) assert.equal(b.immutable,a.immutable,`${b.id}: immutable prefix digest changed without a component change`);
+   else {
+    assert.notEqual(b.immutable,a.immutable,`${b.id}: immutable prefix components changed without changing its digest`);
+    for(const component of changedParts) {
+     const key=`${component}:${a.immutableParts[component]}->${b.immutableParts[component]}`;
+     const approval=approvals.get(key);
+     if (!approval) throw new Error(`${b.id}: immutable prefix ${component} changed without approval`);
+     appliedImmutableApprovals.set(key,approval);
+     approvedPrefixGrowth+=b.immutablePartBytes[component]-a.immutablePartBytes[component];
+    }
+   }
+  } else assert.equal(b.immutable,a.immutable,`${b.id}: immutable prefix changed`);
   assert.equal(b.options,a.options,`${b.id}: cache/provider options changed`);
   // Goal text is allowed to be laid out differently (see below), which moves the
   // explicit marker with it. Rows with identical goal text must match exactly.
@@ -60,17 +95,32 @@ export function compareReports(baseline, candidate) {
   // Goal text (policy, task list, snapshot) may be split differently now, but
   // everything else must be byte-identical and in the same order.
   const live=blk=>/\[PI GOAL|\[TASK LIST|\[This is the current goal policy|Only the latest goal policy|Goal snapshot:|\[POST-COMPACTION RESYNC/.test((blk.text??JSON.stringify(blk.raw)).slice(0,120));
-  const keep=r=>r.blocks.filter(blk=>!live(blk)).map(blk=>/msg_pi_\d+/.test(JSON.stringify(blk.raw))?digest(JSON.stringify(blk.raw).replace(/msg_pi_\d+/g,'msg_pi')):blk.hash);
+  if (liveApprovals.size && a.blocks.length===b.blocks.length) {
+   for (const [index,before] of a.blocks.entries()) {
+    const after=b.blocks[index];
+    if (!live(before) || !live(after) || before.hash===after.hash) continue;
+    const key=`${before.hash}->${after.hash}`;
+    const approval=liveApprovals.get(key);
+    if (!approval) continue;
+    appliedLiveApprovals.set(key,approval);
+    approvedLiveGrowth+=after.bytes-before.bytes;
+   }
+  }
+  const keep=r=>r.blocks.filter(blk=>!live(blk)).map(blk=>{
+   const role=blk.raw?.role;
+   if (approvedSystemBlockChange && (role==='system'||role==='developer')) return `system:${role}`;
+   return /msg_pi_\d+/.test(JSON.stringify(blk.raw))?digest(JSON.stringify(blk.raw).replace(/msg_pi_\d+/g,'msg_pi')):blk.hash;
+  });
   assert.deepEqual(keep(b),keep(a),`${b.id}: non-goal content changed`);
   assert.ok(b.blocks.length>=a.blocks.length-1 && b.blocks.length<=a.blocks.length+1,`${b.id}: unexpected block count`);
-  assert.ok(b.bytes<=a.bytes+200,`${b.id}: request got larger`);
+  assert.ok(b.bytes<=a.bytes+200+approvedPrefixGrowth+approvedLiveGrowth,`${b.id}: request got larger`);
   differences.push({scenario:b.id,reason:'policy-counters-snapshot-split',bytes:b.bytes-a.bytes});
   if(a.reuse) {
    assert.ok(b.reuse && b.reuse.blocks>=a.reuse.blocks-1,`${b.id}: warm-prefix blocks lost`);
    assert.ok(b.reuse.bytes>=a.reuse.bytes-Math.max(300,a.reuse.bytes*0.05),`${b.id}: reusable history lost`);
   }
  }
- return {scenarios:candidate.rows.length,approvedDifferences:differences};
+ return {scenarios:candidate.rows.length,approvedDifferences:differences,approvedImmutableDeltas:[...appliedImmutableApprovals.values()],approvedLiveDeltas:[...appliedLiveApprovals.values()]};
 }
 
 /** Ten state/task transitions from #108. Task progress must not break the prefix. */

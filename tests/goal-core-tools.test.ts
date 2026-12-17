@@ -25,6 +25,7 @@ import { createGoal, goalFocusDetails, normalizeGoalRecord } from "../extensions
 import { parseGoalFile, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 import { STATE_ENTRY } from "../extensions/goal-format.ts";
 import { invalidateGoalSettingsCache } from "../extensions/settings/files.ts";
+import { readGoalMeasurements } from "../extensions/goal-measurements.ts";
 import { activeGoalFiles, ledgerEvents, removeDir, tempDir } from "./support/fs.ts";
 
 interface HarnessOptions {
@@ -819,6 +820,87 @@ test("an unexpected auditor exception releases completion resources", async () =
 		assert.equal(h.core.view.auditProgress, null);
 		assert.equal(h.core.state.goal!.status, "active");
 	} finally { f.cleanup(); }
+});
+
+test("an auditor error verdict keeps the goal active, retries, and does not count as a failed audit", async () => {
+	const f = makeFixture();
+	const counters = () => Object.assign({}, ...readGoalMeasurements(f.cwd).buckets.map(bucket => bucket.counts));
+	try {
+		writeFileSync(path.join(f.cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({ measureOutcomes: true }));
+		invalidateGoalSettingsCache();
+		let audits = 0;
+		const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
+			audits += 1;
+			if (audits === 1) throw new Error("review provider failed");
+			return { approved: true, output: "Evidence checked. <approved/>" };
+		} });
+		await start(h);
+		const execute = h.tools.get("update_goal")!.execute as any;
+		const first = await execute("audit-error", { status: "complete" }, undefined, undefined, h.ctx);
+		assert.match(first.content[0].text, /review provider failed/);
+		assert.equal(h.core.state.goal!.status, "active", "an error verdict must not complete the goal");
+		const outcomes = ledgerEvents(f.cwd).filter(event => event.type === "audit_result");
+		assert.equal(outcomes.length, 1);
+		assert.equal(outcomes[0]?.verdict, "error");
+		assert.match(String(outcomes[0]?.report), /review provider failed/);
+		assert.equal(counters().audits_rejected ?? 0, 0, "an error verdict is not a rejected/failed audit");
+		assert.equal(counters().audits_approved ?? 0, 0);
+
+		const retry = await execute("audit-retry", { status: "complete" }, undefined, undefined, h.ctx);
+		assert.match(retry.content[0].text, /Goal/i);
+		assert.equal(h.core.state.goal!.status, "complete", "a retry can approve the goal");
+		assert.equal(counters().audits_rejected ?? 0, 0);
+		assert.equal(counters().audits_approved, 1);
+	} finally { invalidateGoalSettingsCache(); f.cleanup(); }
+});
+
+test("a superseded audit error is settled once and is not counted as a failed audit", async () => {
+	const f = makeFixture();
+	const counters = () => Object.assign({}, ...readGoalMeasurements(f.cwd).buckets.map(bucket => bucket.counts));
+	let resolveFirst!: (value: any) => void;
+	let resolveSecond!: (value: any) => void;
+	let firstEntered!: () => void;
+	let secondEntered!: () => void;
+	const firstReady = new Promise<void>(resolve => { firstEntered = resolve; });
+	const secondReady = new Promise<void>(resolve => { secondEntered = resolve; });
+	let calls = 0;
+	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
+		calls += 1;
+		return new Promise(resolve => {
+			if (calls === 1) { resolveFirst = resolve; firstEntered(); }
+			else { resolveSecond = resolve; secondEntered(); }
+		});
+	} });
+	try {
+		writeFileSync(path.join(f.cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({ measureOutcomes: true }));
+		invalidateGoalSettingsCache();
+		await start(h);
+		const execute = h.tools.get("update_goal")!.execute as any;
+		const first = execute("old", { status: "complete" }, undefined, undefined, h.ctx);
+		await firstReady;
+		const second = execute("new", { status: "complete" }, undefined, undefined, h.ctx);
+		await secondReady;
+		const oldOutcome = ledgerEvents(f.cwd).filter(event => event.type === "audit_result")[0];
+		assert.equal(oldOutcome?.verdict, "error");
+		assert.match(String(oldOutcome?.report), /replaced this audit/i);
+		assert.equal(counters().audits_rejected ?? 0, 0);
+		resolveFirst({ approved: true, output: "stale approval" });
+		assert.match((await first).content[0].text, /cancelled/i);
+		resolveSecond({ approved: true, output: "current approval" });
+		await second;
+		assert.equal(h.core.state.goal!.status, "complete");
+		const outcomes = ledgerEvents(f.cwd).filter(event => event.type === "audit_result");
+		assert.equal(outcomes.length, 2);
+		assert.equal(outcomes[1]?.verdict, "approved");
+		assert.equal(counters().audits_approved, 1);
+		assert.equal(counters().audits_rejected ?? 0, 0);
+	} finally {
+		resolveFirst?.({ approved: false, output: "cleanup" });
+		resolveSecond?.({ approved: false, output: "cleanup" });
+		h.core.view.clearAuditResult();
+		invalidateGoalSettingsCache();
+		f.cleanup();
+	}
 });
 
 test("malformed update_goal input does not flush buffered goal state", async () => {

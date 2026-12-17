@@ -161,14 +161,44 @@ test("session project cwd controls command aliases and fixed command collisions 
 		assert.match(h.notifications.at(-1) ?? "", /Choose a goal command/);
 	} finally { h.close(); rmSync(cwd, { recursive: true, force: true }); }
 
-	for (const commands of [{ goal: ["loop"] }]) {
+	for (const commands of [{ goal: ["loop"] }, { "goal-status": ["gx settings controls"] }]) {
 		const collision = fixture({ commands });
 		try {
 			await collision.emit("session_start");
 			assert.equal(collision.core.loadedCommands, undefined, "unsafe aliases fall back to the built-in command set");
-			assert.ok(collision.core.controlWarnings?.some(warning => /belongs to Pi or another command/.test(warning)));
+			assert.ok(collision.core.controlWarnings?.some(warning => /belongs to Pi or another command|reserved for settings recovery/.test(warning)));
 		} finally { collision.close(); }
 	}
+});
+
+test("session_start re-registers changed command settings and retires old roots", async () => {
+	const h = fixture();
+	try {
+		await h.emit("session_start");
+		assert.equal(h.commands.has("gx"), true);
+		h.mutate("project", "set", ["commands", "goal"], ["work new"]);
+		h.mutate("project", "set", ["commands", "goal-tweak"], ["work edit"]);
+		await h.emit("session_start", { reason: "reload" });
+		assert.equal(h.commands.has("work"), true);
+		assert.deepEqual(h.core.loadedCommands?.goal, ["work new"]);
+		h.messages.length = 0;
+		await h.commands.get("work")!.handler("new Ship the fix", h.ctx);
+		assert.ok(h.messages.map(String).join("\n").includes("Ship the fix"));
+
+		h.mutate("project", "set", ["commands", "goal"], ["gx"]);
+		h.mutate("project", "unset", ["commands", "goal-tweak"]);
+		await h.emit("session_start", { reason: "reload" });
+		assert.deepEqual(h.core.loadedCommands?.goal, ["gx"]);
+		h.notifications.length = 0;
+		await h.commands.get("work")!.handler("new Old root", h.ctx);
+		assert.match(h.notifications.at(-1) ?? "", /\/work is not configured/);
+		h.messages.length = 0;
+		await h.commands.get("gx")!.handler("-- status page redesign", h.ctx);
+		const prompt = h.messages.map(String).join("\n");
+		assert.ok(prompt.includes("GOAL CONFIRMATION"));
+		assert.ok(prompt.includes("status page redesign"));
+		assert.ok(!prompt.includes("-- status page redesign"));
+	} finally { h.close(); }
 });
 
 test("partial command overrides retain /gx defaults for unconfigured actions", async () => {

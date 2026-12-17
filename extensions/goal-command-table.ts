@@ -120,7 +120,7 @@ export function commandProblems(commands: GoalCommands | undefined, occupiedRoot
 	for (const { id, path } of commandRoutes(commands)) {
 		const root = path.split(" ")[0]!;
 		if (PI_COMMAND_ROOTS.has(root) || reservedRoots.has(root)) problems.push(t("/{root} belongs to Pi or another command.", { root }));
-		if (path === "gx settings" && id !== "goal-settings") problems.push(t("/gx settings is reserved for settings recovery."));
+		if (id !== "goal-settings" && (path === "gx settings" || path.startsWith("gx settings "))) problems.push(t("/gx settings is reserved for settings recovery."));
 		const owner = owners.get(path);
 		if (owner && owner !== id) problems.push(t("/{path} is already assigned to {owner}.", { path, owner }));
 		owners.set(path, id);
@@ -193,8 +193,8 @@ export function registerCommandRoots(
 				let match = matchCommandRoute(routes, root, args);
 				if (match && root === "gx") {
 					const defaultMatch = matchCommandRoute(defaultRoutes, root, args);
-					const draftRootAvailable = routes.some(route => route.id === "goal" && route.path === root);
-					if (draftRootAvailable && defaultMatch) {
+					const draftActionAvailable = routes.some(route => route.id === "goal" && route.path.split(" ")[0] === root);
+					if (draftActionAvailable && defaultMatch) {
 						if (defaultMatch.id === match.id && !acceptsDefaultCommandArguments(match.id, match.args)) match = { id: "goal", args };
 						else if (match.id === "goal" && defaultMatch.id !== "goal" && acceptsDefaultCommandArguments(defaultMatch.id, defaultMatch.args)) match = undefined;
 					}

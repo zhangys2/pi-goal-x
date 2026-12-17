@@ -50,6 +50,26 @@ test("goal text may be re-split but nothing else may change", () => {
 	assert.throws(() => compareReports(baseline, make("edited history", "Goal snapshot: 12 tokens")), /non-goal content changed/);
 });
 
+test("approved immutable component pairs and live block growth are exact", () => {
+	const payload = {system: "host policy v1", messages: [{role: "user", content: "history"}], tools: [{name: "read", parameters: {type: "object", properties: {}}}]};
+	const baseline = {version: 1, rows: [{id: "prefix", ...summarize(payload)}]};
+	const systemChanged = {version: 1, rows: [{id: "prefix", ...summarize({...payload, system: "host policy v2"})}]};
+	const approval = [{component: "system", from: baseline.rows[0].immutableParts.system, to: systemChanged.rows[0].immutableParts.system, reason: "test"}];
+	const result = compareReports(baseline, systemChanged, approval);
+	assert.equal(result.approvedImmutableDeltas.length, 1);
+	assert.throws(() => compareReports(baseline, systemChanged), /immutable prefix system changed without approval/);
+	assert.throws(() => compareReports(baseline, systemChanged, [{...approval[0], component: "tools"}]), /immutable prefix system changed without approval/);
+	const toolsChanged = {version: 1, rows: [{id: "prefix", ...summarize({...payload, tools: [{name: "read", parameters: {type: "object", properties: {path: {type: "string"}}}}]})}]};
+	assert.throws(() => compareReports(baseline, toolsChanged, approval), /immutable prefix tools changed without approval/);
+
+	const livePayload = (policy: string) => ({messages: [{role: "user", content: "history"}, {role: "user", content: `[PI GOAL ACTIVE goalId=x]\n${policy}`}], tools: payload.tools});
+	const liveBaseline = {version: 1, rows: [{id: "live", ...summarize(livePayload("old policy"))}]};
+	const liveGrown = {version: 1, rows: [{id: "live", ...summarize(livePayload("new policy ".repeat(100)))}]};
+	assert.throws(() => compareReports(liveBaseline, liveGrown), /request got larger/);
+	const liveApproval = [{from: liveBaseline.rows[0].blocks[1].hash, to: liveGrown.rows[0].blocks[1].hash}];
+	assert.equal(compareReports(liveBaseline, liveGrown, [], liveApproval).approvedLiveDeltas.length, 1);
+});
+
 test("cache gate rejects serialized early-content changes and removed or relocated markers", () => {
 	const payload = {system: "host policy", messages: [{role: "user", content: [{type: "text", text: "stable history", cache_control: {type: "ephemeral"}}, {type: "text", text: "more history"}]}], tools: [{name: "read", parameters: {type: "object", properties: {}}}]};
 	const wrap = (value: typeof payload) => ({version: 1, rows: [{id: "wire", ...summarize(value)}]});

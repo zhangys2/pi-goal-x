@@ -190,5 +190,5 @@ test("a session with a goal does not load the Oracle or the drafting code", () =
 	// Warm, jiti needs about 1ms per file and 0.05ms per KB; cold it is about 3ms per KB.
 	assert.ok(loaded.size <= 85, `${loaded.size} files load with the engine (bound 85)`);
 	const bytes = [...loaded.values()].reduce((sum, size) => sum + size, 0);
-	assert.ok(bytes < 640_000, `${(bytes / 1024).toFixed(0)} KiB of source loads with the engine (bound 625 KiB)`);
+	assert.ok(bytes / 1024 < 625, `${(bytes / 1024).toFixed(0)} KiB of source loads with the engine (bound 625 KiB)`);
 });

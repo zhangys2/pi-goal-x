@@ -6,14 +6,15 @@ import path from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {buildReport} from './cache-report.mjs';
 import {compareReports} from './cache-compare.mjs';
+import {APPROVED_IMMUTABLE_DELTAS, APPROVED_LIVE_BLOCK_DELTAS} from './approved-cache-differences.mjs';
 
 const root=fileURLToPath(new URL('../../',import.meta.url));
-// The payload every later change is compared against. Move it only when a
-// change to the cached prompt is intended and reviewed. Last moved for the
-// fixed tool list (#126), task snapshots (#108) and the smaller drafting
-// tools; before that, 0.34.0. Repinned after merging upstream 0.36.4 with the
-// fork's /gx command namespace and schema additions (3032299).
-const ref='30322994330c043605f97fa4edfc36519491037f';
+// Compare against the last upstream release before the fork's features merged
+// (0.36.4). Fork prompt/tool additions are approved only as exact component
+// hash pairs in approved-cache-differences.mjs; the older fork main b5ff421 is
+// not a sound pin because it predates upstream's fixed tool list and retention
+// fixes.
+const ref='119fa444054a5d96c788a9faf8e7c33f7e927a41';
 const output=process.env.PI_GOAL_CACHE_REPORT_DIR??mkdtempSync(path.join(tmpdir(),'goal-cache-evidence-'));
 mkdirSync(output,{recursive:true});
 const baselineRoot=mkdtempSync(path.join(tmpdir(),'goal-cache-baseline-'));
@@ -34,7 +35,7 @@ try {
  writeFileSync(baselineFile,JSON.stringify(baseline,null,2)+'\n');
  const candidate=await buildReport();
  writeFileSync(path.join(output,'candidate.json'),JSON.stringify(candidate,null,2)+'\n');
- const comparison=compareReports(baseline,candidate);
+ const comparison=compareReports(baseline,candidate,APPROVED_IMMUTABLE_DELTAS,APPROVED_LIVE_BLOCK_DELTAS);
  writeFileSync(path.join(output,'comparison.json'),JSON.stringify(comparison,null,2)+'\n');
- console.log(`Cache gate PASS: ${comparison.scenarios} adapter scenarios; ${comparison.approvedDifferences.length} exact approved display deltas; 1,000 bounded transitions. Evidence: ${output}`);
+ console.log(`Cache gate PASS: ${comparison.scenarios} adapter scenarios; ${comparison.approvedDifferences.length} exact approved display deltas; ${comparison.approvedImmutableDeltas.length} approved immutable prefix component deltas; ${comparison.approvedLiveDeltas.length} approved live block deltas; 1,000 bounded transitions. Evidence: ${output}`);
 } finally {rmSync(baselineRoot,{recursive:true,force:true});}
