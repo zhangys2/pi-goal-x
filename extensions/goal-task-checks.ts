@@ -7,9 +7,9 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { statSync } from "node:fs";
 import path from "node:path";
 
-export const MAX_TASK_CHECKS = 8;
-export const DEFAULT_CHECK_TIMEOUT_SECONDS = 600;
-export const MAX_CHECK_TIMEOUT_SECONDS = 3600;
+import { DEFAULT_CHECK_TIMEOUT_SECONDS, MAX_CHECK_TIMEOUT_SECONDS, MAX_TASK_CHECKS } from "./goal-task-limits.ts";
+export { DEFAULT_CHECK_TIMEOUT_SECONDS, MAX_CHECK_TIMEOUT_SECONDS, MAX_TASK_CHECKS };
+// Shared task check limits live in goal-task-limits.ts.
 const MAX_CHECK_OUTPUT_CHARS = 4000;
 
 export interface TaskCheck {

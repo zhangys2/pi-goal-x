@@ -1,8 +1,9 @@
 import * as fs from "node:fs";
-import { atomicWriteGoalFile } from "./storage/goal-files.ts";
+import { writeGoalArtifactFile } from "./storage/goal-files.ts";
 import { goalStoragePath } from "./storage/goal-root.ts";
 import { acquireGoalLock } from "./storage/goal-lock.ts";
-import { goalSettingsPath, readSettingsLayer } from "./goal-settings.ts";
+import { goalSettingsPath } from "./settings/files.ts";
+import { readSettingsLayer } from "./settings/files.ts";
 import type { GoalLedgerEvent } from "./goal-ledger.ts";
 
 const RELATIVE_FILE = ".pi/goals/goal_measurements.json";
@@ -80,7 +81,7 @@ function prune(store: Store, now: number): boolean {
 	return store.buckets.length !== before;
 }
 function write(cwd: string, store: Store): void {
-	atomicWriteGoalFile({ cwd }, ".pi/goals", RELATIVE_FILE, JSON.stringify(store, null, 2) + "\n");
+	writeGoalArtifactFile({ cwd }, ".pi/goals", RELATIVE_FILE, JSON.stringify(store, null, 2) + "\n");
 }
 function withMeasurementsLock<T>(cwd: string, operation: () => T): T {
 	const lock = acquireGoalLock({ cwd }, MEASUREMENTS_LOCK_ID, MEASUREMENTS_LOCK_OPTIONS);

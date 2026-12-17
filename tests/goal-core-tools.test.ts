@@ -1,3 +1,4 @@
+import { createExtensionHarness } from "./support/extension-harness.ts";
 import { appendGoalEvent } from "../extensions/goal-ledger.ts";
 /**
  * Stage 3 core-tools tests: create_goal / get_goal / update_goal.
@@ -15,23 +16,23 @@ import { appendGoalEvent } from "../extensions/goal-ledger.ts";
  *    active, with the goal_blocked ledger event.
  */
 
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import test from "node:test";
 import assert from "node:assert/strict";
 
-import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
-import goalExtension from "../extensions/goal.ts";
 import { createGoal, goalFocusDetails, normalizeGoalRecord } from "../extensions/goal-record.ts";
 import { parseGoalFile, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
-import { goalLedgerPath } from "../extensions/goal-ledger.ts";
 import { STATE_ENTRY } from "../extensions/goal-format.ts";
+import { invalidateGoalSettingsCache } from "../extensions/settings/files.ts";
+import { readGoalMeasurements } from "../extensions/goal-measurements.ts";
+import { activeGoalFiles, ledgerEvents, removeDir, tempDir } from "./support/fs.ts";
 
 interface HarnessOptions {
 	cwd: string;
 	sessionEntries: unknown[];
 	hasUI?: boolean;
+	mode?: "tui" | "rpc" | "json" | "print";
 	runCompletionAuditor?: (...args: any[]) => Promise<any>;
 	settings?: Record<string, unknown>;
 	uiCustom?: (...args: any[]) => Promise<any>;
@@ -39,57 +40,21 @@ interface HarnessOptions {
 }
 
 function createHarness(options: HarnessOptions) {
-	const handlers = new Map<string, Function>();
-	const commands = new Map<string, any>();
-	const tools = new Map<string, ToolDefinition>();
-	let activeTools = ["read", "bash", "edit", "write"];
-	const pi = {
-		registerTool: (def: ToolDefinition) => { tools.set(def.name, def); },
-		registerCommand: (name: string, def: any) => { commands.set(name, def); },
-		on: (event: string, handler: Function) => { handlers.set(event, handler); },
-		appendEntry: () => {},
-		registerMessageRenderer: () => {},
-		sendMessage: (message: any, opts?: any) => { options.onSendMessage?.(message, opts); },
-		getActiveTools: () => [...activeTools],
-		setActiveTools: (names: string[]) => { activeTools = [...names]; },
-		hasUI: options.hasUI ?? false,
-	};
-	const ctx = {
+	return createExtensionHarness({
 		cwd: options.cwd,
-		hasUI: options.hasUI ?? false,
-		sessionManager: {
-			getBranch: () => options.sessionEntries,
-			getCwd: () => options.cwd,
-			getSessionId: () => "core-tools-session",
-			getRoot: () => options.cwd,
-		},
-		ui: {
-			notify: () => {},
-			setStatus: () => {},
-			setWidget: () => {},
-			onTerminalInput: () => () => {},
-			select: async () => undefined,
-			confirm: async () => false,
-			custom: options.uiCustom ?? (async () => undefined),
-		},
-		getSystemPrompt: () => "base prompt",
-		isIdle: () => true,
-		hasPendingMessages: () => false,
-		abort: () => {},
-	} as unknown as ExtensionContext;
-	goalExtension(pi as any, { runCompletionAuditor: options.runCompletionAuditor });
-	return {
-		handlers,
-		commands,
-		tools,
-		ctx,
-		get activeTools() { return [...activeTools]; },
-		get core() { return (pi as unknown as { _goalCore: any })._goalCore; },
-	};
+		sessionEntries: options.sessionEntries,
+		hasUI: options.hasUI,
+		mode: options.mode,
+		sessionId: "core-tools-session",
+		systemPrompt: "base prompt",
+		runCompletionAuditor: options.runCompletionAuditor,
+		ui: options.uiCustom ? { custom: options.uiCustom } : undefined,
+		pi: options.onSendMessage ? { sendMessage: options.onSendMessage } : undefined,
+	});
 }
 
 function makeFixture(opts: { objective?: string; tokenBudget?: number; pauseReason?: string; status?: string } = {}) {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-core-"));
+	const cwd = tempDir("goal-core-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	const goal = createGoal({
 		objective: opts.objective ?? "=== Goal ===\nObjective: Core tools test",
@@ -101,25 +66,8 @@ function makeFixture(opts: { objective?: string; tokenBudget?: number; pauseReas
 	if (opts.status === "complete") goal.status = "complete" as const;
 	const written = writeActiveGoalFile({ cwd }, goal);
 	const sessionEntries = [{ type: "custom", customType: "pi-goal-focus", data: goalFocusDetails(goal.id, "created") }];
-	const cleanup = () => { try { rmSync(cwd, { recursive: true, force: true }); } catch {} };
+	const cleanup = () => { removeDir(cwd); };
 	return { cwd, goal: written, sessionEntries, cleanup };
-}
-
-function activeGoalFiles(cwd: string): string[] {
-	try {
-		return readdirSync(path.join(cwd, ".pi", "goals")).filter((n) => n.startsWith("active_goal_"));
-	} catch {
-		return [];
-	}
-}
-
-function ledgerEvents(cwd: string): Array<Record<string, unknown>> {
-	const filePath = goalLedgerPath({ cwd });
-	try {
-		return readFileSync(filePath, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
-	} catch {
-		return [];
-	}
 }
 
 async function start(h: ReturnType<typeof createHarness>): Promise<void> {
@@ -129,173 +77,8 @@ async function start(h: ReturnType<typeof createHarness>): Promise<void> {
 
 // ── Tool surface ─────────────────────────────────────────────────────────────
 
-test("completion propagates tool cancellation and cannot approve after cancellation", async () => {
-	const f = makeFixture();
-	const controller = new AbortController();
-	let receivedSignal: AbortSignal | undefined;
-	let dialogs = 0;
-	try {
-		const h = createHarness({
-			cwd: f.cwd, sessionEntries: f.sessionEntries, hasUI: true,
-			uiCustom: async () => { dialogs++; return "complete_without_audit"; },
-			runCompletionAuditor: async (args) => {
-				receivedSignal = args.signal;
-				controller.abort();
-				return { approved: true, output: "<approved/>" };
-			},
-		});
-		await start(h);
-		await assert.rejects((h.tools.get("update_goal")!.execute as any)("cancel", { status: "complete" }, controller.signal, undefined, h.ctx), { name: "AbortError" });
-		assert.equal(receivedSignal?.aborted, true);
-		assert.equal(h.core.state.goal.status, "active");
-		assert.equal(h.core.auditAnimationTimer, null);
-		assert.equal(h.core.auditAbortController, null);
-		assert.equal(h.core.auditProgress, null);
-		assert.equal(dialogs, 0, "operation cancellation cannot offer an audit bypass");
-	} finally { f.cleanup(); }
-});
-
-test("completion cancellation from the context never opens the Escape dialog", async () => {
-	const f = makeFixture();
-	const controller = new AbortController();
-	let dialogs = 0;
-	try {
-		const h = createHarness({
-			cwd: f.cwd, sessionEntries: f.sessionEntries, hasUI: true,
-			uiCustom: async () => { dialogs++; return "complete_without_audit"; },
-			runCompletionAuditor: async (args) => {
-				controller.abort();
-				assert.equal(args.signal.aborted, true);
-				return { approved: false, error: "Auditor aborted." };
-			},
-		});
-		(h.ctx as any).signal = controller.signal;
-		await start(h);
-		await assert.rejects((h.tools.get("update_goal")!.execute as any)("cancel", { status: "complete" }, undefined, undefined, h.ctx), { name: "AbortError" });
-		assert.equal(dialogs, 0);
-		assert.equal(h.core.state.goal.status, "active");
-		assert.equal(h.core.auditAnimationTimer, null);
-	} finally { f.cleanup(); }
-});
-
-test("session shutdown cancels an in-flight completion without offering a bypass", async () => {
-	const f = makeFixture();
-	try {
-		let h: ReturnType<typeof createHarness>;
-		h = createHarness({
-			cwd: f.cwd, sessionEntries: f.sessionEntries,
-			runCompletionAuditor: async (args) => {
-				await h.handlers.get("session_shutdown")!({}, h.ctx);
-				assert.equal(args.signal.aborted, true);
-				return { approved: true, output: "<approved/>" };
-			},
-		});
-		await start(h);
-		await assert.rejects((h.tools.get("update_goal")!.execute as any)("shutdown", { status: "complete" }, undefined, undefined, h.ctx), { name: "AbortError" });
-		assert.equal(h.core.state.goal.status, "active");
-		assert.equal(h.core.auditAnimationTimer, null);
-		assert.equal(h.core.auditAbortController, null);
-		assert.equal(h.core.auditProgress, null);
-	} finally { f.cleanup(); }
-});
-
-test("a cancelled old-session audit cannot clear a replacement session's audit resources", async () => {
-	const f = makeFixture();
-	let resolveFirst!: (value: any) => void;
-	let resolveSecond!: (value: any) => void;
-	let firstEntered!: () => void;
-	let secondEntered!: () => void;
-	const firstReady = new Promise<void>((resolve) => { firstEntered = resolve; });
-	const secondReady = new Promise<void>((resolve) => { secondEntered = resolve; });
-	let calls = 0;
-	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
-		calls++;
-		return new Promise((resolve) => {
-			if (calls === 1) { resolveFirst = resolve; firstEntered(); }
-			else { resolveSecond = resolve; secondEntered(); }
-		});
-	} });
-	try {
-		await start(h);
-		const execute = (h.tools.get("update_goal")!.execute as any);
-		const first = execute("old", { status: "complete" }, undefined, undefined, h.ctx);
-		const cancelled = assert.rejects(first, { name: "AbortError" });
-		await firstReady;
-		await start(h);
-		const second = execute("new", { status: "complete" }, undefined, undefined, h.ctx);
-		await secondReady;
-		const timer = h.core.auditAnimationTimer;
-		const controller = h.core.auditAbortController;
-		resolveFirst({ approved: true, output: "<approved/>" });
-		await cancelled;
-		assert.equal(h.core.auditAnimationTimer, timer);
-		assert.equal(h.core.auditAbortController, controller);
-		assert.ok(h.core.auditProgress);
-		resolveSecond({ approved: false, output: "<disapproved/>" });
-		await second;
-	} finally {
-		resolveFirst?.({ approved: false, output: "<disapproved/>" });
-		resolveSecond?.({ approved: false, output: "<disapproved/>" });
-		h.core.clearAuditResult();
-		f.cleanup();
-	}
-});
-
-test("a newer completion attempt ignores the older audit verdict", async () => {
-	const f = makeFixture();
-	let resolveFirst!: (value: any) => void;
-	let resolveSecond!: (value: any) => void;
-	let firstEntered!: () => void;
-	let secondEntered!: () => void;
-	const firstReady = new Promise<void>(resolve => { firstEntered = resolve; });
-	const secondReady = new Promise<void>(resolve => { secondEntered = resolve; });
-	let calls = 0;
-	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
-		calls++;
-		return new Promise(resolve => {
-			if (calls === 1) { resolveFirst = resolve; firstEntered(); }
-			else { resolveSecond = resolve; secondEntered(); }
-		});
-	} });
-	try {
-		await start(h);
-		const execute = h.tools.get("update_goal")!.execute as any;
-		const first = execute("old", { status: "complete" }, undefined, undefined, h.ctx);
-		await firstReady;
-		const second = execute("new", { status: "complete" }, undefined, undefined, h.ctx);
-		await secondReady;
-		resolveFirst({ approved: true, output: "stale approval" });
-		const oldResult = await first;
-		assert.match(oldResult.content[0].text, /cancelled/i);
-		assert.equal(h.core.state.goal.status, "active");
-		resolveSecond({ approved: true, output: "current approval" });
-		await second;
-		const audits = ledgerEvents(f.cwd).filter(event => event.type === "audit_result");
-		assert.equal(audits.length, 1);
-		assert.equal(audits[0]?.auditId, ledgerEvents(f.cwd).filter(event => event.type === "audit_started").at(-1)?.auditId);
-	} finally {
-		resolveFirst?.({ approved: false, output: "cleanup" });
-		resolveSecond?.({ approved: false, output: "cleanup" });
-		h.core.clearAuditResult();
-		f.cleanup();
-	}
-});
-
-test("an unexpected auditor exception releases completion resources", async () => {
-	const f = makeFixture();
-	try {
-		const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => { throw new Error("review failed"); } });
-		await start(h);
-		await assert.rejects((h.tools.get("update_goal")!.execute as any)("throw", { status: "complete" }, undefined, undefined, h.ctx), /review failed/);
-		assert.equal(h.core.auditAnimationTimer, null);
-		assert.equal(h.core.auditAbortController, null);
-		assert.equal(h.core.auditProgress, null);
-		assert.equal(h.core.state.goal.status, "active");
-	} finally { f.cleanup(); }
-});
-
-test("exactly three goal tools are advertised when tasks are disabled", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-core-notasks-"));
+test("disabling tasks advertises the three core tools and the drafting tools", async () => {
+	const cwd = tempDir("goal-core-notasks-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	writeFileSync(path.join(cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({ disableTasks: true }));
 	const goal = createGoal({ objective: "Tasks disabled", autoContinue: true, sisyphus: false }, Date.UTC(2026, 7, 4, 10, 0, 0));
@@ -306,18 +89,18 @@ test("exactly three goal tools are advertised when tasks are disabled", async ()
 			sessionEntries: [{ type: "custom", customType: "pi-goal-focus", data: goalFocusDetails(goal.id, "created") }],
 		});
 		await start(h);
-		for (const present of ["create_goal", "get_goal", "update_goal"]) {
+		for (const present of ["create_goal", "get_goal", "update_goal", "goal_questionnaire", "propose_goal_draft"]) {
 			assert.ok(h.activeTools.includes(present), `${present} must be advertised`);
 		}
 		for (const absent of [
-			"propose_task_list", "complete_task", "skip_task",
+			"propose_task_list", "complete_task", "skip_task", "goal_question",
 			"complete_goal", "pause_goal", "abort_goal",
-			"propose_goal_draft", "propose_goal_tweak", "step_complete",
+			"set_goal_tasks", "update_goal_task", "propose_goal_tweak", "step_complete",
 		]) {
 			assert.equal(h.activeTools.includes(absent), false, `${absent} must NOT be advertised`);
 		}
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
@@ -344,8 +127,26 @@ test("create_goal creates, focuses, and reports other open goals", async () => {
 	}
 });
 
+test("create_goal ends the turn only where a continuation can follow", async () => {
+	for (const mode of ["tui", "rpc", "print", "json"] as const) {
+		const f = makeFixture();
+		try {
+			const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, mode });
+			await start(h);
+			const result = await (h.tools.get("create_goal")!.execute as any)("create-ui", {
+				objective: "=== Goal ===\nObjective: Terminate check",
+				mode: "regular",
+			}, undefined, undefined, h.ctx);
+			const continues = mode === "tui" || mode === "rpc";
+			assert.equal(result.terminate, continues, continues ? `${mode}: the auto-continue takes over` : `${mode}: the run goes on in the same turn`);
+		} finally {
+			f.cleanup();
+		}
+	}
+});
+
 test("create_goal accepts token_budget and sisyphus mode", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-core-budget-"));
+	const cwd = tempDir("goal-core-budget-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	try {
 		const h = createHarness({ cwd, sessionEntries: [] });
@@ -364,7 +165,7 @@ test("create_goal accepts token_budget and sisyphus mode", async () => {
 		assert.match(JSON.stringify(result.content), /Budget: 5000 tokens/);
 		assert.equal(parsed.sisyphus, true, "sisyphus mode must be persisted");
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
@@ -412,7 +213,7 @@ test("create_goal enforces the configured max objective length setting", async (
 
 test("get_goal returns the complete stable snapshot", async () => {
 	const now = new Date().toISOString();
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-core-snapshot-"));
+	const cwd = tempDir("goal-core-snapshot-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	const goal = createGoal({ objective: "Snapshot goal", autoContinue: true, sisyphus: true }, Date.UTC(2026, 7, 4, 11, 0, 0));
 	goal.tokenBudget = 1000;
@@ -441,7 +242,7 @@ test("get_goal returns the complete stable snapshot", async () => {
 		assert.ok(text.includes("Verification contract:"), "contract present");
 		assert.ok(text.includes(`Path: ${written.activePath}`), "path present");
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
@@ -449,7 +250,7 @@ test("get_goal returns the complete stable snapshot", async () => {
 
 test("get_goal default is concise; verbose retains full diagnostics", async () => {
 	const now = new Date().toISOString();
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-core-concise-"));
+	const cwd = tempDir("goal-core-concise-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	const goal = createGoal({ objective: "Concise snapshot goal", autoContinue: true, sisyphus: false }, Date.UTC(2026, 7, 4, 11, 0, 0));
 	goal.verificationContract = "Run npm test (0 failures).";
@@ -484,24 +285,11 @@ test("get_goal default is concise; verbose retains full diagnostics", async () =
 		assert.ok(vtext.includes("Lifecycle:"), "verbose keeps lifecycle guidance");
 		assert.ok(vtext.includes("Path:"), "verbose keeps paths");
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
 	}
 });
 
 // ── update_goal(complete) without paperwork ──────────────────────────────────
-
-test("malformed update_goal input does not flush buffered goal state", async () => {
-	const f = makeFixture();
-	try {
-		const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries });
-		await start(h);
-		h.core.goalService.beginTurn(h.ctx, h.core.state.goal.id);
-		const result = await (h.tools.get("update_goal")!.execute as any)("invalid", { status: "complete", reason: "conflicting filler" }, undefined, undefined, h.ctx);
-		assert.equal(result.terminate, false);
-		assert.match(result.content[0].text, /conflicts/);
-		assert.equal(h.core.goalService.isTurnBuffered(), true);
-	} finally { f.cleanup(); }
-});
 
 test("update_goal(complete) runs the auditor without a verification-summary parameter", async () => {
 	const f = makeFixture();
@@ -529,34 +317,10 @@ test("update_goal(complete) runs the auditor without a verification-summary para
 		assert.ok(events.some((e) => e.type === "audit_result" && (e as any).verdict === "approved"), "audit_result ledger event");
 		assert.ok(events.some((e) => e.type === "goal_completed"), "goal_completed ledger event");
 		// §15.4: approval shows the result card during deferred completion.
-		assert.equal(h.core.auditResult?.verdict, "approved", "approval sets the result card verdict");
+		assert.equal(h.core.view.auditResult?.verdict, "approved", "approval sets the result card verdict");
 	} finally {
 		f.cleanup();
 	}
-});
-
-test("audit result cards expire after six seconds and repeated shutdown clears them", async (t) => {
-	t.mock.timers.enable({ apis: ["setTimeout"] });
-	const f = makeFixture();
-	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => ({ approved: false, output: "Missing evidence\n<disapproved/>" }) });
-	try {
-		await start(h);
-		const execute = h.tools.get("update_goal")!.execute as any;
-		await execute("result", { status: "complete" }, undefined, undefined, h.ctx);
-		assert.equal(h.core.auditResult?.verdict, "disapproved");
-		t.mock.timers.tick(5999);
-		assert.equal(h.core.auditResult?.verdict, "disapproved");
-		t.mock.timers.tick(1);
-		assert.equal(h.core.auditResult, null);
-		await execute("another-result", { status: "complete" }, undefined, undefined, h.ctx);
-		await h.handlers.get("session_shutdown")!({}, h.ctx);
-		await h.handlers.get("session_shutdown")!({}, h.ctx);
-		t.mock.timers.tick(6000);
-		assert.equal(h.core.auditResult, null);
-		assert.equal(h.core.auditProgress, null);
-		assert.equal(h.core.auditAnimationTimer, null);
-		assert.equal(h.core.auditAbortController, null);
-	} finally { h.core.clearAuditResult(); f.cleanup(); }
 });
 
 test("update_goal(complete) with a rejection keeps the goal open with feedback", async () => {
@@ -573,13 +337,14 @@ test("update_goal(complete) with a rejection keeps the goal open with feedback",
 		const result = await (update.execute as any)("update-2", { status: "complete" }, undefined, undefined, h.ctx);
 		const text = result.content?.[0]?.text ?? "";
 		assert.ok(text.includes("Goal audit rejected"), "rejection feedback returned");
+		assert.ok(text.includes("Missing requirement") && !text.includes("<disapproved/>"), "the verdict marker is not shown");
 		assert.equal(activeGoalFiles(f.cwd).length, 1, "goal stays open");
 		const events = ledgerEvents(f.cwd);
 		assert.ok(events.some((e) => e.type === "audit_result" && (e as any).verdict === "disapproved"), "disapproved audit recorded");
 		// §15.4: the result card state is set for the widget, then clears.
-		assert.deepEqual(h.core.auditResult?.verdict, "disapproved", "rejection sets the result card verdict");
-		h.core.clearAuditResult();
-		assert.equal(h.core.auditResult, null, "clearAuditResult restores the normal dashboard state");
+		assert.deepEqual(h.core.view.auditResult?.verdict, "disapproved", "rejection sets the result card verdict");
+		h.core.view.clearAuditResult();
+		assert.equal(h.core.view.auditResult, null, "clearAuditResult restores the normal dashboard state");
 	} finally {
 		f.cleanup();
 	}
@@ -688,7 +453,7 @@ test("update_goal(paused) surfaces an apply failure instead of claiming success 
 // ── Stage 1 hardening: lifecycle authority and completion paths ──────────────
 
 test("legacy paused record with autoContinue:true stays paused after session restore", async () => {
-	const cwd = mkdtempSync(path.join(tmpdir(), "goal-core-pausedrestore-"));
+	const cwd = tempDir("goal-core-pausedrestore-");
 	mkdirSync(path.join(cwd, ".pi", "goals", "archived"), { recursive: true });
 	// Legacy on-disk record: paused status with a stale true continuation flag.
 	const legacy = normalizeGoalRecord({
@@ -717,7 +482,34 @@ test("legacy paused record with autoContinue:true stays paused after session res
 		assert.equal(parsed?.status, "paused", "disk record must stay paused after restore");
 		assert.equal(parsed?.autoContinue, true, "autoContinue flag survives as data");
 	} finally {
-		try { rmSync(cwd, { recursive: true, force: true }); } catch {}
+		removeDir(cwd);
+	}
+});
+
+test("update_goal(complete) skips the audit when the auditor is disabled in the global settings file", async () => {
+	const f = makeFixture();
+	const globalFile = path.join(f.cwd, "global-settings.json");
+	const previous = process.env.PI_GOAL_GLOBAL_SETTINGS_FILE;
+	let auditorCalled = 0;
+	try {
+		writeFileSync(globalFile, JSON.stringify({ disabled: true }));
+		process.env.PI_GOAL_GLOBAL_SETTINGS_FILE = globalFile;
+		invalidateGoalSettingsCache();
+		const h = createHarness({
+			cwd: f.cwd,
+			sessionEntries: f.sessionEntries,
+			runCompletionAuditor: async () => { auditorCalled += 1; throw new Error("auditor must not run"); },
+		});
+		await start(h);
+		const update = h.tools.get("update_goal")!;
+		const result = await (update.execute as any)("update-global", { status: "complete" }, undefined, undefined, h.ctx);
+		assert.ok((result.content?.[0]?.text ?? "").includes("auditor disabled in settings"));
+		assert.equal(auditorCalled, 0, "a globally disabled auditor must not run");
+	} finally {
+		if (previous === undefined) delete process.env.PI_GOAL_GLOBAL_SETTINGS_FILE;
+		else process.env.PI_GOAL_GLOBAL_SETTINGS_FILE = previous;
+		invalidateGoalSettingsCache();
+		f.cleanup();
 	}
 });
 
@@ -821,7 +613,7 @@ test("focus changed while audit runs cancels completion without modifying the go
 			sessionEntries: f.sessionEntries,
 			runCompletionAuditor: async () => {
 				// The user changes focus during the independent audit, before its result.
-				await h.commands.get("gx").handler("unfocus", h.ctx);
+				await h.commands.get("gx").handler("unfocus " + (""), h.ctx);
 				return { approved: true, disapproved: false, output: "All good\n<approved/>" };
 			},
 		});
@@ -832,7 +624,13 @@ test("focus changed while audit runs cancels completion without modifying the go
 		assert.ok(text.includes("no longer focused"), `completion must be cancelled, got: ${text.slice(0, 120)}`);
 		assert.equal(activeGoalFiles(f.cwd).length, 1, "goal must remain open and unmodified");
 		const events = ledgerEvents(f.cwd);
-		assert.equal(events.some((e) => e.type === "audit_result"), false, "no audit result when focus changed during audit");
+		const outcomes = events.filter((e) => e.type === "audit_result");
+		assert.equal(outcomes.length, 1, "focus interruption has exactly one recorded outcome");
+		const outcome = outcomes[0];
+		assert.ok(outcome);
+		assert.equal(outcome.verdict, "error");
+		assert.match(String(outcome.report), /focus changed/i);
+		assert.equal(outcome.goalId, events.find((e) => e.type === "audit_started")?.goalId);
 	} finally {
 		f.cleanup();
 	}
@@ -856,4 +654,288 @@ test("create_goal rejects fractional, zero, and unsafe token_budget values", asy
 	} finally {
 		f.cleanup();
 	}
+});
+
+test("completion propagates tool cancellation and cannot approve after cancellation", async () => {
+	const f = makeFixture();
+	const controller = new AbortController();
+	let receivedSignal: AbortSignal | undefined;
+	let dialogs = 0;
+	try {
+		const h = createHarness({
+			cwd: f.cwd, sessionEntries: f.sessionEntries, hasUI: true,
+			uiCustom: async () => { dialogs++; return "complete_without_audit"; },
+			runCompletionAuditor: async (args) => {
+				receivedSignal = args.signal;
+				controller.abort();
+				return { approved: true, output: "<approved/>" };
+			},
+		});
+		await start(h);
+		await assert.rejects((h.tools.get("update_goal")!.execute as any)("cancel", { status: "complete" }, controller.signal, undefined, h.ctx), { name: "AbortError" });
+		assert.equal(receivedSignal?.aborted, true);
+		assert.equal(h.core.state.goal!.status, "active");
+		assert.equal(h.core.view.auditAnimationTimer, null);
+		assert.equal(h.core.state.activeAudit, null);
+		assert.equal(h.core.view.auditProgress, null);
+		assert.equal(dialogs, 0, "operation cancellation cannot offer an audit bypass");
+	} finally { f.cleanup(); }
+});
+
+test("completion cancellation from the context never opens the Escape dialog", async () => {
+	const f = makeFixture();
+	const controller = new AbortController();
+	let dialogs = 0;
+	try {
+		const h = createHarness({
+			cwd: f.cwd, sessionEntries: f.sessionEntries, hasUI: true,
+			uiCustom: async () => { dialogs++; return "complete_without_audit"; },
+			runCompletionAuditor: async (args) => {
+				controller.abort();
+				assert.equal(args.signal.aborted, true);
+				return { approved: false, error: "Auditor aborted." };
+			},
+		});
+		(h.ctx as any).signal = controller.signal;
+		await start(h);
+		await assert.rejects((h.tools.get("update_goal")!.execute as any)("cancel", { status: "complete" }, undefined, undefined, h.ctx), { name: "AbortError" });
+		assert.equal(dialogs, 0);
+		assert.equal(h.core.state.goal!.status, "active");
+		assert.equal(h.core.view.auditAnimationTimer, null);
+	} finally { f.cleanup(); }
+});
+
+test("session shutdown cancels an in-flight completion without offering a bypass", async () => {
+	const f = makeFixture();
+	try {
+		let h: ReturnType<typeof createHarness>;
+		h = createHarness({
+			cwd: f.cwd, sessionEntries: f.sessionEntries,
+			runCompletionAuditor: async (args) => {
+				await h.handlers.get("session_shutdown")!({}, h.ctx);
+				assert.equal(args.signal.aborted, true);
+				return { approved: true, output: "<approved/>" };
+			},
+		});
+		await start(h);
+		await assert.rejects((h.tools.get("update_goal")!.execute as any)("shutdown", { status: "complete" }, undefined, undefined, h.ctx), { name: "AbortError" });
+		assert.equal(h.core.state.goal!.status, "active");
+		assert.equal(h.core.view.auditAnimationTimer, null);
+		assert.equal(h.core.state.activeAudit, null);
+		assert.equal(h.core.view.auditProgress, null);
+	} finally { f.cleanup(); }
+});
+
+test("a cancelled old-session audit cannot clear a replacement session's audit resources", async () => {
+	const f = makeFixture();
+	let resolveFirst!: (value: any) => void;
+	let resolveSecond!: (value: any) => void;
+	let firstEntered!: () => void;
+	let secondEntered!: () => void;
+	const firstReady = new Promise<void>((resolve) => { firstEntered = resolve; });
+	const secondReady = new Promise<void>((resolve) => { secondEntered = resolve; });
+	let calls = 0;
+	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
+		calls++;
+		return new Promise((resolve) => {
+			if (calls === 1) { resolveFirst = resolve; firstEntered(); }
+			else { resolveSecond = resolve; secondEntered(); }
+		});
+	} });
+	try {
+		await start(h);
+		const execute = (h.tools.get("update_goal")!.execute as any);
+		const first = execute("old", { status: "complete" }, undefined, undefined, h.ctx);
+		const cancelled = assert.rejects(first, { name: "AbortError" });
+		await firstReady;
+		await start(h);
+		const second = execute("new", { status: "complete" }, undefined, undefined, h.ctx);
+		await secondReady;
+		const timer = h.core.view.auditAnimationTimer;
+		const audit = h.core.state.activeAudit;
+		resolveFirst({ approved: true, output: "<approved/>" });
+		await cancelled;
+		assert.equal(h.core.view.auditAnimationTimer, timer);
+		assert.equal(h.core.state.activeAudit, audit);
+		assert.ok(h.core.view.auditProgress);
+		resolveSecond({ approved: false, output: "<disapproved/>" });
+		await second;
+	} finally {
+		resolveFirst?.({ approved: false, output: "<disapproved/>" });
+		resolveSecond?.({ approved: false, output: "<disapproved/>" });
+		h.core.view.clearAuditResult();
+		f.cleanup();
+	}
+});
+
+test("a newer completion attempt ignores the older audit verdict", async () => {
+	const f = makeFixture();
+	let resolveFirst!: (value: any) => void;
+	let resolveSecond!: (value: any) => void;
+	let firstEntered!: () => void;
+	let secondEntered!: () => void;
+	const firstReady = new Promise<void>(resolve => { firstEntered = resolve; });
+	const secondReady = new Promise<void>(resolve => { secondEntered = resolve; });
+	let calls = 0;
+	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
+		calls++;
+		return new Promise(resolve => {
+			if (calls === 1) { resolveFirst = resolve; firstEntered(); }
+			else { resolveSecond = resolve; secondEntered(); }
+		});
+	} });
+	try {
+		await start(h);
+		const execute = h.tools.get("update_goal")!.execute as any;
+		const first = execute("old", { status: "complete" }, undefined, undefined, h.ctx);
+		await firstReady;
+		const second = execute("new", { status: "complete" }, undefined, undefined, h.ctx);
+		await secondReady;
+		resolveFirst({ approved: true, output: "stale approval" });
+		const oldResult = await first;
+		assert.match(oldResult.content[0].text, /cancelled/i);
+		assert.equal(h.core.state.goal!.status, "active");
+		resolveSecond({ approved: true, output: "current approval" });
+		await second;
+		const audits = ledgerEvents(f.cwd).filter(event => event.type === "audit_result");
+		assert.equal(audits.length, 2);
+		assert.equal(audits.at(-1)?.auditId, ledgerEvents(f.cwd).filter(event => event.type === "audit_started").at(-1)?.auditId);
+	} finally {
+		resolveFirst?.({ approved: false, output: "cleanup" });
+		resolveSecond?.({ approved: false, output: "cleanup" });
+		h.core.view.clearAuditResult();
+		f.cleanup();
+	}
+});
+
+test("an unexpected auditor exception releases completion resources", async () => {
+	const f = makeFixture();
+	try {
+		const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => { throw new Error("review failed"); } });
+		await start(h);
+		const thrown = await (h.tools.get("update_goal")!.execute as any)("throw", { status: "complete" }, undefined, undefined, h.ctx);
+		assert.match(thrown.content?.[0]?.text ?? "", /review failed/);
+		assert.equal(h.core.view.auditAnimationTimer, null);
+		assert.equal(h.core.state.activeAudit, null);
+		assert.equal(h.core.view.auditProgress, null);
+		assert.equal(h.core.state.goal!.status, "active");
+	} finally { f.cleanup(); }
+});
+
+test("an auditor error verdict keeps the goal active, retries, and does not count as a failed audit", async () => {
+	const f = makeFixture();
+	const counters = () => Object.assign({}, ...readGoalMeasurements(f.cwd).buckets.map(bucket => bucket.counts));
+	try {
+		writeFileSync(path.join(f.cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({ measureOutcomes: true }));
+		invalidateGoalSettingsCache();
+		let audits = 0;
+		const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
+			audits += 1;
+			if (audits === 1) throw new Error("review provider failed");
+			return { approved: true, output: "Evidence checked. <approved/>" };
+		} });
+		await start(h);
+		const execute = h.tools.get("update_goal")!.execute as any;
+		const first = await execute("audit-error", { status: "complete" }, undefined, undefined, h.ctx);
+		assert.match(first.content[0].text, /review provider failed/);
+		assert.equal(h.core.state.goal!.status, "active", "an error verdict must not complete the goal");
+		const outcomes = ledgerEvents(f.cwd).filter(event => event.type === "audit_result");
+		assert.equal(outcomes.length, 1);
+		assert.equal(outcomes[0]?.verdict, "error");
+		assert.match(String(outcomes[0]?.report), /review provider failed/);
+		assert.equal(counters().audits_rejected ?? 0, 0, "an error verdict is not a rejected/failed audit");
+		assert.equal(counters().audits_approved ?? 0, 0);
+
+		const retry = await execute("audit-retry", { status: "complete" }, undefined, undefined, h.ctx);
+		assert.match(retry.content[0].text, /Goal/i);
+		assert.equal(h.core.state.goal!.status, "complete", "a retry can approve the goal");
+		assert.equal(counters().audits_rejected ?? 0, 0);
+		assert.equal(counters().audits_approved, 1);
+	} finally { invalidateGoalSettingsCache(); f.cleanup(); }
+});
+
+test("a superseded audit error is settled once and is not counted as a failed audit", async () => {
+	const f = makeFixture();
+	const counters = () => Object.assign({}, ...readGoalMeasurements(f.cwd).buckets.map(bucket => bucket.counts));
+	let resolveFirst!: (value: any) => void;
+	let resolveSecond!: (value: any) => void;
+	let firstEntered!: () => void;
+	let secondEntered!: () => void;
+	const firstReady = new Promise<void>(resolve => { firstEntered = resolve; });
+	const secondReady = new Promise<void>(resolve => { secondEntered = resolve; });
+	let calls = 0;
+	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => {
+		calls += 1;
+		return new Promise(resolve => {
+			if (calls === 1) { resolveFirst = resolve; firstEntered(); }
+			else { resolveSecond = resolve; secondEntered(); }
+		});
+	} });
+	try {
+		writeFileSync(path.join(f.cwd, ".pi", "pi-goal-x-settings.json"), JSON.stringify({ measureOutcomes: true }));
+		invalidateGoalSettingsCache();
+		await start(h);
+		const execute = h.tools.get("update_goal")!.execute as any;
+		const first = execute("old", { status: "complete" }, undefined, undefined, h.ctx);
+		await firstReady;
+		const second = execute("new", { status: "complete" }, undefined, undefined, h.ctx);
+		await secondReady;
+		const oldOutcome = ledgerEvents(f.cwd).filter(event => event.type === "audit_result")[0];
+		assert.equal(oldOutcome?.verdict, "error");
+		assert.match(String(oldOutcome?.report), /replaced this audit/i);
+		assert.equal(counters().audits_rejected ?? 0, 0);
+		resolveFirst({ approved: true, output: "stale approval" });
+		assert.match((await first).content[0].text, /cancelled/i);
+		resolveSecond({ approved: true, output: "current approval" });
+		await second;
+		assert.equal(h.core.state.goal!.status, "complete");
+		const outcomes = ledgerEvents(f.cwd).filter(event => event.type === "audit_result");
+		assert.equal(outcomes.length, 2);
+		assert.equal(outcomes[1]?.verdict, "approved");
+		assert.equal(counters().audits_approved, 1);
+		assert.equal(counters().audits_rejected ?? 0, 0);
+	} finally {
+		resolveFirst?.({ approved: false, output: "cleanup" });
+		resolveSecond?.({ approved: false, output: "cleanup" });
+		h.core.view.clearAuditResult();
+		invalidateGoalSettingsCache();
+		f.cleanup();
+	}
+});
+
+test("malformed update_goal input does not flush buffered goal state", async () => {
+	const f = makeFixture();
+	try {
+		const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries });
+		await start(h);
+		h.core.goalService.beginTurn(h.ctx, h.core.state.goal!.id);
+		const result = await (h.tools.get("update_goal")!.execute as any)("invalid", { status: "complete", reason: "conflicting filler" }, undefined, undefined, h.ctx);
+		assert.equal(result.terminate, false);
+		assert.match(result.content[0].text, /conflicts/);
+		assert.equal(h.core.goalService.isTurnBuffered(), true);
+	} finally { f.cleanup(); }
+});
+
+test("audit result cards expire after six seconds and repeated shutdown clears them", async (t) => {
+	t.mock.timers.enable({ apis: ["setTimeout"] });
+	const f = makeFixture();
+	const h = createHarness({ cwd: f.cwd, sessionEntries: f.sessionEntries, runCompletionAuditor: async () => ({ approved: false, output: "Missing evidence\n<disapproved/>" }) });
+	try {
+		await start(h);
+		const execute = h.tools.get("update_goal")!.execute as any;
+		await execute("result", { status: "complete" }, undefined, undefined, h.ctx);
+		assert.equal(h.core.view.auditResult?.verdict, "disapproved");
+		t.mock.timers.tick(5999);
+		assert.equal(h.core.view.auditResult?.verdict, "disapproved");
+		t.mock.timers.tick(1);
+		assert.equal(h.core.view.auditResult, null);
+		await execute("another-result", { status: "complete" }, undefined, undefined, h.ctx);
+		await h.handlers.get("session_shutdown")!({}, h.ctx);
+		await h.handlers.get("session_shutdown")!({}, h.ctx);
+		t.mock.timers.tick(6000);
+		assert.equal(h.core.view.auditResult, null);
+		assert.equal(h.core.view.auditProgress, null);
+		assert.equal(h.core.view.auditAnimationTimer, null);
+		assert.equal(h.core.state.activeAudit, null);
+	} finally { h.core.view.clearAuditResult(); f.cleanup(); }
 });

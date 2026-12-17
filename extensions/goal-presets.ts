@@ -1,4 +1,4 @@
-import { mutateSettingsLayer } from "./goal-settings.ts";
+import { mutateSettingsLayer } from "./settings/mutate.ts";
 
 export type GoalPreset = "lightweight" | "structured" | "audited";
 

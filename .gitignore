@@ -7,3 +7,4 @@ experiments/runs/
 .pi-subagents/
 # Created when a Windows process runs here with SystemDrive unset; never project content.
 /%SystemDrive%/
+/dist/

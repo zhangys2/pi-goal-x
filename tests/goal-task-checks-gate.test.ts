@@ -12,7 +12,7 @@ import test from "node:test";
 
 import type { ExtensionContext, ToolDefinition } from "@earendil-works/pi-coding-agent";
 import goalExtension from "../extensions/goal.ts";
-import { convertFlatTasks, mergeTasksWithExisting } from "../extensions/goal-task-tools.ts";
+import { convertFlatTasks, mergeTasksWithExisting } from "../extensions/goal-task-tree.ts";
 import { createGoal, goalFocusDetails, normalizeTaskItem, type GoalRecord } from "../extensions/goal-record.ts";
 import { parseGoalFile, writeActiveGoalFile } from "../extensions/storage/goal-files.ts";
 import { goalLedgerPath } from "../extensions/goal-ledger.ts";
@@ -21,7 +21,7 @@ const node = process.execPath;
 const pass = { command: node, args: ["-e", "process.exit(0)"] };
 const fail = { command: node, args: ["-e", "console.error('CHECK_BROKE'); process.exit(2)"] };
 
-function harness(cwd: string, sessionEntries: unknown[]) {
+async function harness(cwd: string, sessionEntries: unknown[]) {
 	const handlers = new Map<string, Function>();
 	const tools = new Map<string, ToolDefinition>();
 	let activeTools = ["read", "bash", "edit", "write"];
@@ -46,7 +46,7 @@ function harness(cwd: string, sessionEntries: unknown[]) {
 		hasPendingMessages: () => false,
 		abort: () => {},
 	} as unknown as ExtensionContext;
-	goalExtension(pi as any);
+	await goalExtension(pi as any);
 	return { handlers, tools, ctx };
 }
 
@@ -56,7 +56,7 @@ async function setup(tasks: Array<Record<string, unknown>>) {
 	const goal = createGoal({ objective: "Checks goal", autoContinue: false, sisyphus: false }, Date.UTC(2026, 8, 19));
 	goal.taskList = { tasks: tasks as any, blockCompletion: false, proposedAt: new Date().toISOString() };
 	writeActiveGoalFile({ cwd }, goal);
-	const h = harness(cwd, [{ type: "custom", customType: "pi-goal-focus", data: goalFocusDetails(goal.id, "created") }]);
+	const h = await harness(cwd, [{ type: "custom", customType: "pi-goal-focus", data: goalFocusDetails(goal.id, "created") }]);
 	await h.handlers.get("session_start")?.({ reason: "start" }, h.ctx);
 	await h.handlers.get("before_agent_start")?.({ systemPrompt: "base", prompt: "go", systemPromptOptions: {} }, h.ctx);
 	const call = async (params: Record<string, unknown>) => (h.tools.get("update_goal_task")!.execute as any)("call", params, undefined, undefined, h.ctx);

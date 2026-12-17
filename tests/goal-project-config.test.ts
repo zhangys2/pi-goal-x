@@ -23,7 +23,7 @@ function harness(cwd: string, answer: string | undefined, hasUI = true) {
 	const prompts: string[] = [];
 	const notices: string[] = [];
 	const ctx = { cwd, hasUI, ui: { select: async (title: string, options: string[]) => { prompts.push(title); return answer === undefined ? undefined : options.find((option) => option.startsWith(answer)); }, notify: (message: string) => { notices.push(message); } } };
-	const core = { enterGoalModal: () => {}, exitGoalModal: () => {} };
+	const core = { state: { enterModal: () => {}, exitModal: () => {} } };
 	return { prompts, notices, offer: () => offerProjectOrchestrationSetup(core as never, ctx as never) };
 }
 

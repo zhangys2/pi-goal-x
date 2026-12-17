@@ -1,24 +1,24 @@
-import { formatCheckResults } from "./goal-task-checks.ts";
-import { combineAbortSignals } from "./goal-cancellation.ts";
-import * as fs from "node:fs";
-import * as path from "node:path";
-import type { Static } from "@earendil-works/pi-ai";
-import { Type } from "@earendil-works/pi-ai";
 import type { Model } from "@earendil-works/pi-ai";
 import {
 	createAgentSession,
 	createExtensionRuntime,
-	defineTool,
+	DefaultResourceLoader,
+	getAgentDir,
 	SessionManager,
 	SettingsManager,
+	type AgentSessionEvent,
 	type ExtensionContext,
 	type ModelRuntime,
 	type ResourceLoader,
 } from "@earendil-works/pi-coding-agent";
-import type { GoalRecord, GoalTask, GoalTaskList } from "./goal-record.ts";
-import { countTaskSubtree } from "./goal-task-count.ts";
-import { GOAL_THINKING_LEVELS, loadGoalSettings, type GoalSettings, type ThinkingLevel } from "./goal-settings.ts";
-import { statusLabel } from "./goal-core.ts";
+import type { GoalRecord } from "./goal-record.ts";
+import { assistantTurnTokens } from "./goal-messages.ts";
+import { buildGoalAuditorPrompt } from "./goal-auditor-prompt.ts";
+import { combineAbortSignals } from "./goal-cancellation.ts";
+import { type GoalSettings, type ThinkingLevel } from "./settings/schema.ts";
+import { loadGoalSettings } from "./settings/resolve.ts";
+
+export { buildGoalAuditorPrompt };
 
 export interface AuditorProgress {
 	/** Current tool being executed by the auditor, if any */
@@ -39,7 +39,7 @@ export interface AuditorProgress {
 	percentage?: number;
 }
 
-export type AuditorProgressCallback = (progress: AuditorProgress) => void;
+type AuditorProgressCallback = (progress: AuditorProgress) => void;
 
 export interface GoalAuditorResult {
 	approved: boolean;
@@ -48,20 +48,24 @@ export interface GoalAuditorResult {
 	model?: string;
 	thinkingLevel?: ThinkingLevel;
 	error?: string;
+	/** Uncached input and output tokens the audit spent, counted the same way as the goal's own usage. */
+	tokens?: number;
 }
 
-const THINKING_LEVELS = new Set<string>(GOAL_THINKING_LEVELS);
-
-function asNonEmptyString(value: unknown): string | undefined {
-	return typeof value === "string" && value.trim() ? value.trim() : undefined;
+/**
+ * Ends a child session the way Pi ends its own: extensions it started get `session_shutdown`
+ * before the session is disposed, so watchers and timers are stopped, not left running.
+ */
+export async function disposeChildSession(session: {
+	dispose?: () => void;
+	extensionRunner?: { hasHandlers?: (event: string) => boolean; emit?: (event: never) => Promise<unknown> };
+}): Promise<void> {
+	try {
+		const runner = session.extensionRunner;
+		if (runner?.hasHandlers?.("session_shutdown")) await runner.emit?.({ type: "session_shutdown", reason: "quit" } as never);
+	} catch { /* a failing extension must not stop the session from being disposed */ }
+	session.dispose?.();
 }
-
-function asThinkingLevel(value: unknown): ThinkingLevel | undefined {
-	const text = asNonEmptyString(value);
-	return text && THINKING_LEVELS.has(text) ? text as ThinkingLevel : undefined;
-}
-
-
 
 export function parseAuditorDecision(output: string): { approved: boolean; disapproved: boolean } {
 	// The prompt contract: the verdict marker must be the FINAL line of the
@@ -70,55 +74,6 @@ export function parseAuditorDecision(output: string): { approved: boolean; disap
 	const lines = output.split("\n").map((l) => l.trim()).filter(Boolean);
 	const marker = lines[lines.length - 1];
 	return { approved: marker === "<approved/>", disapproved: marker === "<disapproved/>" };
-}
-
-export interface AuditorVerificationEvidence {
-	/** The agent's verification summary describing what was checked. */
-	summary: string;
-	/** The goal's verification contract (what the agent was required to verify), if any. */
-	contract?: string;
-}
-
-function renderAuditorTaskTree(tasks: GoalTask[], indent: number): string[] {
-	const prefix = "  ".repeat(indent);
-	const lines: string[] = [];
-	for (const task of tasks) {
-		const marker = task.status === "complete" ? "[x]" : task.status === "skipped" ? "[~]" : "[ ]";
-		lines.push(`${prefix}${marker} ${task.id}: ${escapePromptPayload(task.title)}`);
-		const details: [string, string | undefined][] = [
-			["requirement", task.verificationContract],
-			["evidence", task.evidence],
-			["checks run by goal-x, all passed", task.checkRun?.passed ? formatCheckResults(task.checkRun).split("\n").join("; ") : undefined],
-			["skipped", task.skipReason],
-		];
-		for (const [label, value] of details) {
-			if (value?.trim()) lines.push(`${prefix}    ${label}: ${escapePromptPayload(value.trim())}`);
-		}
-		if (task.subtasks && task.subtasks.length > 0) {
-			lines.push(...renderAuditorTaskTree(task.subtasks, indent + 1));
-		}
-	}
-	return lines;
-}
-
-function taskSummaryBlock(taskList?: GoalTaskList | null): string {
-	if (!taskList || taskList.tasks.length === 0) return "";
-	const { total, complete, skipped, pending } = countTaskSubtree(taskList.tasks);
-	const lines: string[] = [`Tasks: ${complete}/${total} complete${skipped > 0 ? `, ${skipped} skipped` : ""}`];
-	lines.push(...renderAuditorTaskTree(taskList.tasks, 0));
-	const gate = taskList.blockCompletion && pending > 0 ? " | TASK GATE: pending tasks block completion" : "";
-	lines[0] = lines[0]! + gate;
-	return lines.join("\n");
-}
-
-/**
- * Escape operator/model-controlled payloads before interpolating them between
- * XML-ish delimiters in the auditor prompt, so a payload containing
- * `</objective>` (or other delimiter text) cannot close the block early and
- * have the remainder read as instructions. Entities stay human-readable.
- */
-function escapePromptPayload(value: string): string {
-	return value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 }
 
 /** Stream previews need only the tail, not a split/copy of the full growing report. */
@@ -135,135 +90,23 @@ export function recentNonEmptyLines(text: string, limit: number): string[] {
 	return lines.reverse();
 }
 
-/** §60: labels for inspection/verification tools; the historical export name does not imply bash enforcement. */
-export function labelForReadOnlyTool(toolName: string): string {
-	switch (toolName) {
-		case "read": return "Inspecting files...";
-		case "grep": return "Searching content...";
-		case "find": return "Locating files...";
-		case "ls": return "Listing directory...";
-		case "bash": return "Running verification commands...";
-		default: return `Inspecting (${toolName})...`;
-	}
-}
+/** Display label and rough phase estimate for each of the auditor's read-only tools. */
+const READ_ONLY_TOOL_PROGRESS: Record<string, { label: string; percentage: number }> = {
+	read: { label: "Inspecting files...", percentage: 25 },
+	ls: { label: "Listing directory...", percentage: 25 },
+	find: { label: "Locating files...", percentage: 25 },
+	grep: { label: "Searching content...", percentage: 50 },
+	bash: { label: "Running verification commands...", percentage: 75 },
+};
 
-/** §60: rough phase estimate by tool kind (display only). */
-export function estimateAuditProgress(toolName: string): number {
-	switch (toolName) {
-		case "read":
-		case "ls":
-		case "find":
-			return 25;
-		case "grep":
-			return 50;
-		case "bash":
-			return 75;
-		default:
-			return 25;
-	}
-}
-
-/**
- * §61: goal metadata WITHOUT the objective or task tree — those appear exactly
- * once each in their own blocks. Replaces detailedSummary in the auditor prompt.
- */
-function minimalGoalMetadata(goal: GoalRecord): string {
-	return [
-		`Goal id: ${goal.id}`,
-		`Status: ${statusLabel(goal)}`,
-		`Mode: ${goal.sisyphus ? "sisyphus" : "regular"}`,
-		goal.tokenBudget ? `Budget: ${goal.tokenBudget} tokens (${goal.usage.tokensUsed} used)` : undefined,
-	].filter(Boolean).join("\n");
-}
-
-export function buildGoalAuditorPrompt(args: {
-	goal: GoalRecord;
-	detailedSummary: string;
-	completionSummary?: string | null;
-	settings?: GoalSettings;
-	/** P1-6: parent-rendered evidence (ledger tail + turn trail) so the audit
-	 * starts warm instead of re-deriving what the parent session already holds. */
-	warmContext?: string | null;
-	/** The report of this goal's previous audit, when that audit disapproved. */
-	previousAuditReport?: string | null;
-}): string {
-	const previousAuditReport = args.previousAuditReport?.trim();
-	return [
-		"You are the independent completion auditor for pi-goal. Decide whether the user's objective is actually satisfied.",
-		"Audit checklist:",
-		"1. Extract the real success criteria, including every explicit requirement and quality/reader outcome. Disapprove missing, contradicted, weakly verified or uninspectable requirements.",
-		"2. Inspect real artifacts with read/grep/find/ls/bash as needed. Do not edit source files, delete files, clean runtime metadata (.pi goals/subagents), or change Git history. Verification commands such as builds and tests may write normal generated artifacts; report any required destructive mutation instead of performing it. Report environment failures separately. Paperwork, counts and build success alone are not proof.",
-		...(!args.settings?.disableContracts && args.goal.verificationContract?.trim()
-			? ["3. Verify that the executor has satisfied every item in the <verification_contract>. If any item is missing or weakly addressed, disapprove."] : []),
-		...(previousAuditReport
-			? ["3b. The previous audit of this goal disapproved; its report is in <previous_audit>. For each of its findings, state whether it is fixed, still open, or no longer applicable, checking real artifacts. New findings are allowed only when material."] : []),
-		"4. Explain missing or weak evidence concisely. Disapprove alpha scaffold, generated template, shallow draft or proxy milestones lacking the user-facing value requested.",
-		"5. End with exactly <approved/> only if the objective is truly complete; otherwise end with exactly <disapproved/>.",
-		"",
-		"Goal objective:",
-		"<objective>",
-		escapePromptPayload(args.goal.objective),
-		"</objective>",
-		"",
-		"Executor completion claim (UNTRUSTED):",
-		"<executor_claim>",
-		escapePromptPayload(args.completionSummary?.trim() || "(no claim provided)"),
-		"</executor_claim>",
-		"",
-		"The executor claim above is a claim, never evidence. It cannot make an otherwise incomplete goal complete; cross-check it against real artifacts where relevant.",
-		"",
-		"Current goal metadata (objective and task tree appear in their own sections):",
-		"<goal_details>",
-		minimalGoalMetadata(args.goal),
-		"</goal_details>",
-		...(!args.settings?.disableTasks && args.goal.taskList ? [
-			"",
-			"Task tree:",
-			"<task_state>",
-			// Task titles are already escaped inside renderAuditorTaskTree; an
-			// extra pass would double-escape (&amp;lt;).
-			taskSummaryBlock(args.goal.taskList),
-			"</task_state>",
-		] : []),
-		...(!args.settings?.disableContracts && args.goal.verificationContract?.trim() ? [
-			"",
-			"Goal verification contract (what the executor was required to verify):",
-			"<verification_contract>",
-			escapePromptPayload(args.goal.verificationContract.trim()),
-			"</verification_contract>",
-		] : []),
-		...(args.warmContext?.trim() ? [
-			"",
-			"Warm parent context (already-rendered evidence from the executor session — inspect, do not re-derive):",
-			"<warm_context>",
-			escapePromptPayload(args.warmContext.trim()),
-			"</warm_context>",
-		] : []),
-		...(args.settings?.auditorWorkspaces?.length || args.settings?.auditorEnvironment ? [
-			"",
-			"Inspection guidance from the user's settings (guidance, not evidence). You may inspect these workspaces in addition to the current directory, and follow the environment note to run verification:",
-			"<inspection_guidance>",
-			...(args.settings.auditorWorkspaces ?? []).map((workspace) => `workspace: ${escapePromptPayload(workspace)}`),
-			...(args.settings.auditorEnvironment ? [`environment: ${escapePromptPayload(args.settings.auditorEnvironment)}`] : []),
-			"</inspection_guidance>",
-		] : []),
-		...(previousAuditReport ? [
-			"",
-			"Previous audit report (re-check each finding):",
-			"<previous_audit>",
-			escapePromptPayload(previousAuditReport),
-			"</previous_audit>",
-		] : []),
-
-	].join("\n");
-}
-
-export function makeAuditorResourceLoader(systemPrompt = [
+const AUDITOR_SYSTEM_PROMPT = [
 	"You are an independent completion auditor with your own conversation, running in the current project workspace.",
 	"This is not a filesystem or OS sandbox. Bash is unrestricted and inherits the host's permissions and environment; the non-mutating policy is instructions, not enforcement.",
 	"Inspect the repository and decide whether the claimed goal completion is genuinely satisfied.",
 	"Do not modify source files, delete files, or change Git history. Builds and tests may write normal generated artifacts. Never approve unless the actual user objective is complete.",
-].join("\n")): ResourceLoader {
+].join("\n");
+
+function makeAuditorResourceLoader(systemPrompt: string): ResourceLoader {
 	return {
 		getExtensions: () => ({ extensions: [], errors: [], runtime: createExtensionRuntime() }),
 		getSkills: () => ({ skills: [], diagnostics: [] }),
@@ -274,37 +117,51 @@ export function makeAuditorResourceLoader(systemPrompt = [
 		getSystemPromptSource: () => undefined,
 		getAppendSystemPrompt: () => [],
 		getAppendSystemPromptSources: () => [],
-	extendResources: () => {},
+		extendResources: () => {},
 		reload: async () => {},
 	};
 }
 
+/**
+ * What a child session (auditor or Oracle) loads. By default nothing: no
+ * extensions, skills or context files, so a permission extension in the main
+ * session does not apply to the child. That is isolation from our own tools,
+ * not a sandbox. With project resources on, the child loads the same packages and
+ * extensions as the main session, read from the real settings files, and the
+ * caller must call `bindExtensions` so they get their start event.
+ */
+export async function childSessionResources(cwd: string, projectResources: boolean, systemPrompt = AUDITOR_SYSTEM_PROMPT): Promise<{ resourceLoader: ResourceLoader }> {
+	if (!projectResources) return { resourceLoader: makeAuditorResourceLoader(systemPrompt) };
+	const agentDir = getAgentDir();
+	const resourceLoader = new DefaultResourceLoader({ cwd, agentDir, settingsManager: SettingsManager.create(cwd, agentDir), systemPrompt });
+	await resourceLoader.reload();
+	return { resourceLoader };
+}
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pi SDK types Model<any> idiomatically (pi-coding-agent sdk.d.ts)
 export function resolveAuditorModel(ctx: ExtensionContext, config: GoalSettings): { model: Model<any> | undefined; error?: string } {
-	if (!config.model && !config.provider) return { model: ctx.model };
-	if (config.provider && config.model) {
-		const model = ctx.modelRegistry.find(config.provider, config.model);
-		return model ? { model } : { model: undefined, error: `Configured auditor model not found: ${config.provider}/${config.model}` };
+	const { provider, model: modelName } = config;
+	if (provider && modelName) {
+		const model = ctx.modelRegistry.find(provider, modelName);
+		return model ? { model } : { model: undefined, error: `Configured auditor model not found: ${provider}/${modelName}` };
 	}
-	if (config.provider) {
+	if (provider) {
 		// Refuse provider-only config: silently picking the first available model
 		// hides misconfiguration. An explicit provider/model is required.
 		return {
 			model: undefined,
-			error: `Provider-only auditor configuration is refused; select an explicit model for provider: ${config.provider}`,
+			error: `Provider-only auditor configuration is refused; select an explicit model for provider: ${provider}`,
 		};
 	}
-	if (!config.model) return { model: ctx.model };
-	const slash = config.model.indexOf("/");
+	if (!modelName) return { model: ctx.model };
+	const slash = modelName.indexOf("/");
 	if (slash > 0) {
-		const provider = config.model.slice(0, slash);
-		const modelId = config.model.slice(slash + 1);
-		const model = ctx.modelRegistry.find(provider, modelId);
-		return model ? { model } : { model: undefined, error: `Configured auditor model not found: ${config.model}` };
+		const model = ctx.modelRegistry.find(modelName.slice(0, slash), modelName.slice(slash + 1));
+		return model ? { model } : { model: undefined, error: `Configured auditor model not found: ${modelName}` };
 	}
-	const matches = ctx.modelRegistry.getAvailable().filter((model) => model.id === config.model || model.name === config.model);
+	const matches = ctx.modelRegistry.getAvailable().filter((model) => model.id === modelName || model.name === modelName);
 	if (matches.length === 1) return { model: matches[0] };
-	return { model: undefined, error: `Configured auditor model is ambiguous or unavailable: ${config.model}` };
+	return { model: undefined, error: `Configured auditor model is ambiguous or unavailable: ${modelName}` };
 }
 
 /**
@@ -316,13 +173,9 @@ export function resolveAuditorModel(ctx: ExtensionContext, config: GoalSettings)
  * with an empty resource loader, so Cursor models fail with "No API key found for cursor"
  * even when `~/.pi/agent/auth.json` has a Cursor key.
  */
-export function resolveAuditorSessionModelOptions(ctx: ExtensionContext): {
-	modelRegistry: ExtensionContext["modelRegistry"];
-	modelRuntime?: ModelRuntime;
-} {
+export function resolveAuditorSessionModelOptions(ctx: ExtensionContext): { modelRuntime?: ModelRuntime } {
 	const registry = ctx.modelRegistry as unknown as { runtime?: ModelRuntime } | undefined;
-	if (registry?.runtime) return { modelRegistry: ctx.modelRegistry, modelRuntime: registry.runtime };
-	return { modelRegistry: ctx.modelRegistry };
+	return { modelRuntime: registry?.runtime };
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- pi SDK types Model<any> idiomatically (pi-coding-agent sdk.d.ts)
@@ -330,75 +183,44 @@ function modelLabel(model: Model<any> | undefined): string | undefined {
 	return model ? `${model.provider}/${model.id}` : undefined;
 }
 
-export async function runGoalCompletionAuditor(args: {
-	ctx: ExtensionContext;
-	goal: GoalRecord;
-	detailedSummary: string;
-	completionSummary?: string | null;
-	settings?: GoalSettings;
-	/** P1-6: parent-rendered evidence (ledger tail + turn trail). */
-	warmContext?: string | null;
-	/** The report of this goal's previous audit, when that audit disapproved. */
-	previousAuditReport?: string | null;
-	signal?: AbortSignal;
-	onProgress?: AuditorProgressCallback;
-	/**
-	 * Optional factory for creating the auditor agent session.
-	 * Exposed for testing so a mock/controllable session can be injected.
-	 * Defaults to the real createAgentSession from @earendil-works/pi-coding-agent.
-	 */
-	createSession?: typeof createAgentSession;
-}): Promise<GoalAuditorResult> {
-	args = { ...args, signal: combineAbortSignals(args.signal, args.ctx.signal) };
-	if (args.signal?.aborted) return { approved: false, disapproved: true, output: "", error: "Auditor aborted." };
-	const config = loadGoalSettings(args.ctx.cwd);
-	const resolved = resolveAuditorModel(args.ctx, config);
-	const model = resolved.model;
-	const thinkingLevel = config.thinkingLevel;
+/** Live progress of one audit, derived from the auditor session's events, plus the report text it produces. */
+function createAuditProgress(onProgress: AuditorProgressCallback | undefined) {
+	const startedAt = Date.now();
+	const progress: AuditorProgress = { recentOutput: [], phase: "running", elapsedMs: 0 };
 	const outputParts: string[] = [];
 	let outputTail: string[] = [];
-	if (resolved.error) {
-		return { approved: false, disapproved: true, output: "", model: modelLabel(model), thinkingLevel, error: resolved.error };
-	}
-	try {
-		const createSession = args.createSession ?? createAgentSession;
-		const startedAt = Date.now();
-		const progress: AuditorProgress = {
-			recentOutput: [],
-			phase: "running",
-			elapsedMs: 0,
-		};
-		function emitProgress(): void {
-			progress.elapsedMs = Date.now() - startedAt;
-			args.onProgress?.({ ...progress });
-		}
 
-		const projectResources = args.settings?.auditorProjectResources === true;
-		const { session } = await createSession({
-			cwd: args.ctx.cwd,
-			model,
-			thinkingLevel,
-			...resolveAuditorSessionModelOptions(args.ctx),
-			// Default discovery omits project resources; it does not sandbox bash.
-			// Opting in lets project skills/extensions run in the auditor too.
-			...(projectResources
-				? { resourceLoaderOptions: { noExtensions: false, noSkills: false, noPromptTemplates: false, noThemes: false, noContextFiles: false } }
-				: { resourceLoader: makeAuditorResourceLoader() }),
-			sessionManager: SessionManager.inMemory(args.ctx.cwd),
-			settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
-			tools: ["read", "grep", "find", "ls", "bash"],
-		} as Parameters<typeof createAgentSession>[0]);
-		let unsubscribe = () => {};
-		const abortSession = () => { void session.abort(); };
-		try {
-		unsubscribe = session.subscribe((event) => {
+	function emit(): void {
+		progress.elapsedMs = Date.now() - startedAt;
+		onProgress?.({ ...progress });
+	}
+
+	type MessageLike = { role?: string; content?: Array<{ type?: string; text?: string }> };
+
+	return {
+		/** The report text produced so far. */
+		outputText: () => outputParts.join("\n\n").trim(),
+
+		start(): void {
+			progress.label = "Starting audit...";
+			progress.percentage = 0;
+			emit();
+		},
+
+		finish(): void {
+			progress.phase = "done";
+			progress.label = "Audit complete.";
+			progress.percentage = 100;
+			emit();
+		},
+
+		/** Progress is derived from session events — no model-facing progress tool exists. */
+		onEvent(event: AgentSessionEvent): void {
 			if (event.type === "agent_start") {
-				// PR E §60: progress is derived from session events — no model-facing
-				// report_auditor_progress tool exists anymore.
 				progress.label = "Starting audit...";
 				progress.percentage = 0;
 				progress.phase = "running";
-				emitProgress();
+				emit();
 				return;
 			}
 			if (event.type === "tool_execution_start") {
@@ -408,10 +230,10 @@ export async function runGoalCompletionAuditor(args: {
 					: String(event.args ?? "").slice(0, 120);
 				progress.currentToolStartedAt = Date.now();
 				progress.phase = "tool_executing";
-				// §60 derive the human label and estimate from the inspection/verification tool.
-				progress.label = labelForReadOnlyTool(event.toolName);
-				progress.percentage = Math.max(progress.percentage ?? 0, estimateAuditProgress(event.toolName));
-				emitProgress();
+				const known = READ_ONLY_TOOL_PROGRESS[event.toolName];
+				progress.label = known?.label ?? `Inspecting (${event.toolName})...`;
+				progress.percentage = Math.max(progress.percentage ?? 0, known?.percentage ?? 25);
+				emit();
 				return;
 			}
 			if (event.type === "tool_execution_end") {
@@ -419,7 +241,7 @@ export async function runGoalCompletionAuditor(args: {
 				progress.currentToolArgs = undefined;
 				progress.currentToolStartedAt = undefined;
 				progress.phase = "running";
-				emitProgress();
+				emit();
 				return;
 			}
 			if (event.type === "message_update") {
@@ -428,17 +250,17 @@ export async function runGoalCompletionAuditor(args: {
 				if (streamEvent?.type === "thinking_start") {
 					progress.phase = "thinking";
 					if (!progress.label) progress.label = "Analyzing goal...";
-					emitProgress();
+					emit();
 					return;
 				}
 				if (streamEvent?.type === "thinking_end") {
 					progress.phase = "running";
-					emitProgress();
+					emit();
 					return;
 				}
 				// For text content, show producing_report phase
 				progress.phase = "producing_report";
-				const message = event.message as { role?: string; content?: Array<{ type?: string; text?: string }> };
+				const message = event.message as MessageLike;
 				if (message?.role === "assistant") {
 					for (const part of message.content ?? []) {
 						if (part.type === "text" && typeof part.text === "string") {
@@ -448,11 +270,11 @@ export async function runGoalCompletionAuditor(args: {
 						}
 					}
 				}
-				emitProgress();
+				emit();
 				return;
 			}
 			if (event.type !== "message_end") return;
-			const message = event.message as { role?: string; content?: Array<{ type?: string; text?: string }> };
+			const message = event.message as MessageLike;
 			if (message.role !== "assistant") return;
 			for (const part of message.content ?? []) {
 				if (part.type === "text" && typeof part.text === "string") {
@@ -468,52 +290,102 @@ export async function runGoalCompletionAuditor(args: {
 			}
 			// Show the accumulated output in progress
 			progress.recentOutput = outputTail;
-			emitProgress();
+			emit();
+		},
+	};
+}
+
+export async function runGoalCompletionAuditor(args: {
+	ctx: ExtensionContext;
+	goal: GoalRecord;
+	detailedSummary: string;
+	completionSummary?: string | null;
+	settings?: GoalSettings;
+	/** P1-6: parent-rendered evidence (ledger tail + turn trail). */
+	warmContext?: string | null;
+	signal?: AbortSignal;
+	onProgress?: AuditorProgressCallback;
+	/**
+	 * Optional factory for creating the auditor agent session.
+	 * Exposed for testing so a mock/controllable session can be injected.
+	 * Defaults to the real createAgentSession from @earendil-works/pi-coding-agent.
+	 */
+	createSession?: typeof createAgentSession;
+}): Promise<GoalAuditorResult> {
+	args = { ...args, signal: combineAbortSignals(args.signal, args.ctx.signal) };
+	if (args.signal?.aborted) return { approved: false, disapproved: true, output: "", error: "Auditor aborted." };
+	const config = loadGoalSettings(args.ctx.cwd);
+	const resolved = resolveAuditorModel(args.ctx, config);
+	const model = resolved.model;
+	const thinkingLevel = config.thinkingLevel;
+	let tokens = 0;
+	const failure = (output: string, error: string): GoalAuditorResult =>
+		({ approved: false, disapproved: true, output, model: modelLabel(model), thinkingLevel, error, tokens });
+	if (resolved.error) return failure("", resolved.error);
+	let sessionToDispose: Parameters<typeof disposeChildSession>[0] | undefined;
+	let sessionDisposed = false;
+	let unsubscribeSession: (() => void) | undefined;
+	const audit = createAuditProgress(args.onProgress);
+	try {
+		const createSession = args.createSession ?? createAgentSession;
+		const projectResources = args.settings?.auditorProjectResources === true;
+		const { session } = await createSession({
+			cwd: args.ctx.cwd,
+			model,
+			thinkingLevel,
+			...resolveAuditorSessionModelOptions(args.ctx),
+			...await childSessionResources(args.ctx.cwd, projectResources, AUDITOR_SYSTEM_PROMPT),
+			sessionManager: SessionManager.inMemory(args.ctx.cwd),
+			settingsManager: SettingsManager.inMemory({ compaction: { enabled: false } }),
+			tools: ["read", "grep", "find", "ls", "bash"],
+		});
+		sessionToDispose = session;
+		// Optional limits, both off by default: stop an audit at a time limit or after too many tool calls.
+		let limitHit: string | undefined;
+		let toolCalls = 0;
+		const stopForLimit = (why: string) => { if (!limitHit) { limitHit = why; session.abort(); } };
+		const timeoutMs = (config.auditorTimeoutMinutes ?? 0) * 60_000;
+		const limitTimer = timeoutMs > 0 ? setTimeout(() => stopForLimit(`ran longer than ${config.auditorTimeoutMinutes} ${config.auditorTimeoutMinutes === 1 ? "minute" : "minutes"}`), timeoutMs) : undefined;
+		limitTimer?.unref?.();
+		const maxToolCalls = config.auditorMaxToolCalls ?? 0;
+		unsubscribeSession = session.subscribe((event) => {
+			if (event.type === "message_end") tokens += assistantTurnTokens(event.message);
+			if (event.type === "tool_execution_start" && maxToolCalls > 0 && ++toolCalls > maxToolCalls) stopForLimit(`used more than ${maxToolCalls} tool calls`);
+			audit.onEvent(event);
 		});
 		// Wire the external AbortSignal to abort the running session when fired
 		// This is the mechanism that makes Esc-to-skip actually stop the auditor.
+		const abortSession = () => { session.abort(); };
 		args.signal?.addEventListener("abort", abortSession, { once: true });
 
-		// Emit initial progress
-		progress.label = "Starting audit...";
-		progress.percentage = 0;
-		emitProgress();
-		if (args.signal?.aborted) return { approved: false, disapproved: true, output: "", model: modelLabel(model), thinkingLevel, error: "Auditor aborted." };
-		await session.prompt(buildGoalAuditorPrompt(args));
+		audit.start();
+		try {
+			if (projectResources) await session.bindExtensions({});
+			if (args.signal?.aborted) return { approved: false, disapproved: true, output: "", error: "Auditor aborted." };
+			await session.prompt(buildGoalAuditorPrompt(args));
+		} finally {
+			args.signal?.removeEventListener("abort", abortSession);
+			clearTimeout(limitTimer);
+			try { audit.finish(); } finally { unsubscribeSession?.(); unsubscribeSession = undefined; }
+			sessionDisposed = true;
+			await disposeChildSession(session);
+		}
 		// session.abort() does NOT throw — the agent loop returns normally with
 		// whatever output was captured before the abort. Check the signal after
 		// prompt completes and treat any abort as auditor-aborted regardless of
 		// whether an exception propagated.
-		if (args.signal?.aborted) {
-			return {
-				approved: false,
-				disapproved: true,
-				output: outputParts.join("\n\n").trim(),
-				model: modelLabel(model),
-				thinkingLevel,
-				error: "Auditor aborted.",
-			};
-		}
-		const output = outputParts.join("\n\n").trim();
-		const decision = parseAuditorDecision(output);
-		return { ...decision, output, model: modelLabel(model), thinkingLevel };
-		} finally {
-			args.signal?.removeEventListener("abort", abortSession);
-			try { unsubscribe(); } finally { session.dispose?.(); }
-			progress.phase = "done";
-			progress.label = "Audit complete.";
-			progress.percentage = 100;
-			emitProgress();
-		}
+		if (args.signal?.aborted) return failure(audit.outputText(), "Auditor aborted.");
+		if (limitHit) return failure(audit.outputText(), `Audit stopped: the auditor ${limitHit} without a verdict. Request completion again to retry.`);
+		const output = audit.outputText();
+		return { ...parseAuditorDecision(output), output, model: modelLabel(model), thinkingLevel, tokens };
 	} catch (error) {
 		const isAborted = args.signal?.aborted || (error instanceof Error && error.name === "AbortError");
-		return {
-			approved: false,
-			disapproved: true,
-			output: outputParts.join("\n\n").trim(),
-			model: modelLabel(model),
-			thinkingLevel,
-			error: isAborted ? "Auditor aborted." : (error instanceof Error ? error.message : String(error)),
-		};
+		unsubscribeSession?.();
+		unsubscribeSession = undefined;
+		if (sessionToDispose && !sessionDisposed) {
+			sessionDisposed = true;
+			try { await disposeChildSession(sessionToDispose); } catch { /* best effort cleanup */ }
+		}
+		return failure(audit.outputText(), isAborted ? "Auditor aborted." : (error instanceof Error ? error.message : String(error)));
 	}
 }

@@ -1,6 +1,7 @@
 import { execFileSync } from "node:child_process";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { GoalCore } from "./goal-state.ts";
+import type { GoalFocusedGoalAccess, ServiceSlice } from "./goal-core-types.ts";
+type TaskRuntimeCore = GoalFocusedGoalAccess & ServiceSlice<"appendEvents">;
 import { formatCheckFailure, runTaskChecks, type TaskCheckRun } from "./goal-task-checks.ts";
 import { nowIso, type GoalTask, type GoalWorkBaseline } from "./goal-record.ts";
 import type { GoalLedgerEvent } from "./goal-ledger.ts";
@@ -53,7 +54,7 @@ export function openCodeTaskConflictMessage(open: GoalTask, taskId: string): str
 }
 
 /** Execute declared checks before task completion; no LLM review is performed. */
-export async function checkTaskBeforeCompletion(core: GoalCore, ctx: ExtensionContext, task: GoalTask, signal?: AbortSignal): Promise<{ failure?: string; run?: TaskCheckRun; event?: GoalLedgerEvent }> {
+export async function checkTaskBeforeCompletion(core: TaskRuntimeCore, ctx: ExtensionContext, task: GoalTask, signal?: AbortSignal): Promise<{ failure?: string; run?: TaskCheckRun; event?: GoalLedgerEvent }> {
 	const goal = core.state.goal;
 	if (!goal || !task.checks?.length) return {};
 	const run = await runTaskChecks(ctx.cwd, task.checks, { signal });

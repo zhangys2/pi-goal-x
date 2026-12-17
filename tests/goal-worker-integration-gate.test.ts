@@ -21,7 +21,7 @@ function git(cwd: string, ...args: string[]): string {
 	return execFileSync("git", args, { cwd, encoding: "utf8" });
 }
 
-function harness(cwd: string, sessionEntries: unknown[], reviews: string[]) {
+async function harness(cwd: string, sessionEntries: unknown[], reviews: string[]) {
 	const handlers = new Map<string, Function>();
 	const tools = new Map<string, ToolDefinition>();
 	let activeTools = ["read", "bash", "edit", "write"];
@@ -46,7 +46,7 @@ function harness(cwd: string, sessionEntries: unknown[], reviews: string[]) {
 		hasPendingMessages: () => false,
 		abort: () => {},
 	} as unknown as ExtensionContext;
-	goalExtension(pi as any);
+	await goalExtension(pi as any);
 	return { handlers, tools, ctx };
 }
 
@@ -75,7 +75,7 @@ async function setup(tasks: Array<Record<string, unknown>>, workers: Record<stri
 	goal.taskList = { tasks: tasks as any, blockCompletion: false, proposedAt: new Date().toISOString() };
 	writeActiveGoalFile({ cwd }, goal);
 	const reviews: string[] = [];
-	const h = harness(cwd, [{ type: "custom", customType: "pi-goal-focus", data: goalFocusDetails(goal.id, "created") }], reviews);
+	const h = await harness(cwd, [{ type: "custom", customType: "pi-goal-focus", data: goalFocusDetails(goal.id, "created") }], reviews);
 	await h.handlers.get("session_start")?.({ reason: "start" }, h.ctx);
 	await h.handlers.get("before_agent_start")?.({ systemPrompt: "base", prompt: "go", systemPromptOptions: {} }, h.ctx);
 	const call = async (params: Record<string, unknown>) => (await (h.tools.get("update_goal_task")!.execute as any)("call", params, undefined, undefined, h.ctx)).content[0].text as string;
