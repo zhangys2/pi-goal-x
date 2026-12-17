@@ -25,7 +25,9 @@ async function runPi(t: import("node:test").TestContext, args: string[], options
 		req.resume();
 		req.on("end", () => {
 			requests++;
-			res.writeHead(200, {"content-type": "text/event-stream"});
+			// A cold goal-engine load can outlast Node's 5 s keep-alive timeout on a busy runner.
+			// This test disables retries, so a closed idle socket would fail the next model request.
+			res.writeHead(200, {"content-type": "text/event-stream", connection: "close"});
 			const chunk = (delta: object, finish: string | null = null) => res.write(`data: ${JSON.stringify({id: "f", object: "chat.completion.chunk", created: 1, model: "fixture", choices: [{index: 0, delta, finish_reason: finish}], ...(finish ? {usage: {prompt_tokens: 10, completion_tokens: 5, total_tokens: 15}} : {})})}\n\n`);
 			const call = options.toolCalls?.[requests - 1];
 			if (call) {
